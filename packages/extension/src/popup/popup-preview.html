@@ -1,0 +1,441 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>DemoPilot — Popup Preview</title>
+    <!--
+      This file serves two roles:
+
+      1. PREVIEW (what you see now): a self-contained static render of all
+         three popup states (idle / recording / complete) using DESIGN.md
+         tokens. Open in any browser to verify the visual design matches the
+         approved mockup at:
+         ~/.gstack/projects/DemoPilot/designs/launch-artifacts-20260503/popup-/variant-C.png
+
+      2. RUNTIME (after popup.ts is implemented): the extension build will
+         replace the body contents below with a single <div id="app"></div>
+         and load popup.css + popup.js. popup.ts mounts only ONE state at a
+         time based on chrome.storage.session state.
+
+      Day 1-2 implementation will swap the static preview body for the
+      dynamic mount point. Until then, the preview keeps the design intent
+      visible and reviewable.
+    -->
+    <style>
+      :root {
+        --bg: #121416;
+        --bg-elevated: #1a1c20;
+        --text: #ffffff;
+        --text-muted: #a5a5a5;
+        --accent-primary: #36afff;
+        --accent-active: #ff7d4d;
+        --accent-success: #4ade80;
+        --border: #2a2c30;
+        --code-bg: #0b0d0f;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        margin: 0;
+        background: #0a0b0d;
+        color: var(--text);
+        font-family: "Inter", -apple-system, BlinkMacSystemFont, "Helvetica Neue",
+          sans-serif;
+        font-size: 14px;
+        line-height: 1.5;
+        padding: 24px;
+      }
+
+      .preview-banner {
+        max-width: 1200px;
+        margin: 0 auto 24px;
+        padding: 12px 16px;
+        background: var(--bg-elevated);
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        color: var(--text-muted);
+        font-size: 12px;
+      }
+
+      .preview-banner code {
+        font-family: "JetBrains Mono", "SF Mono", Menlo, monospace;
+        background: var(--code-bg);
+        padding: 1px 6px;
+        border-radius: 3px;
+        color: var(--text);
+      }
+
+      .states-row {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 24px;
+        justify-content: center;
+        max-width: 1300px;
+        margin: 0 auto;
+      }
+
+      .state-frame {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 8px;
+      }
+
+      .state-label {
+        font-size: 11px;
+        text-transform: uppercase;
+        letter-spacing: 0.08em;
+        color: var(--text-muted);
+        font-weight: 600;
+      }
+
+      .popup {
+        width: 380px;
+        min-height: 520px;
+        background: var(--bg);
+        border-radius: 12px;
+        border: 1px solid var(--border);
+        padding: 20px;
+        display: flex;
+        flex-direction: column;
+        gap: 16px;
+        box-shadow: 0 10px 40px rgba(0, 0, 0, 0.5);
+      }
+
+      .popup-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+      }
+
+      .wordmark {
+        font-size: 18px;
+        font-weight: 700;
+        letter-spacing: -0.01em;
+      }
+
+      .icon-btn {
+        width: 24px;
+        height: 24px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        color: var(--text-muted);
+        cursor: pointer;
+        border-radius: 4px;
+      }
+
+      .icon-btn:hover {
+        background: var(--bg-elevated);
+        color: var(--text);
+      }
+
+      .h1 {
+        font-size: 24px;
+        font-weight: 700;
+        letter-spacing: -0.01em;
+        margin: 0;
+      }
+
+      .helper-text {
+        color: var(--text-muted);
+        font-size: 13px;
+      }
+
+      .btn {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        width: 100%;
+        padding: 12px 16px;
+        border-radius: 6px;
+        border: none;
+        font-family: inherit;
+        font-weight: 600;
+        font-size: 14px;
+        cursor: pointer;
+        transition: opacity 150ms ease-out;
+      }
+
+      .btn:hover {
+        opacity: 0.9;
+      }
+
+      .btn-primary {
+        background: var(--accent-primary);
+        color: var(--bg);
+      }
+
+      .btn-secondary {
+        background: var(--bg-elevated);
+        color: var(--text);
+        border: 1px solid var(--border);
+      }
+
+      .btn-tertiary {
+        background: transparent;
+        color: var(--text-muted);
+      }
+
+      .recording-indicator {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        font-weight: 600;
+      }
+
+      .pulse-dot {
+        width: 10px;
+        height: 10px;
+        border-radius: 50%;
+        background: var(--accent-active);
+        box-shadow: 0 0 0 0 rgba(255, 125, 77, 0.5);
+        animation: pulse 1.4s ease-out infinite;
+      }
+
+      @keyframes pulse {
+        0% {
+          box-shadow: 0 0 0 0 rgba(255, 125, 77, 0.6);
+        }
+        70% {
+          box-shadow: 0 0 0 10px rgba(255, 125, 77, 0);
+        }
+        100% {
+          box-shadow: 0 0 0 0 rgba(255, 125, 77, 0);
+        }
+      }
+
+      .timer {
+        color: var(--text-muted);
+        font-family: "JetBrains Mono", monospace;
+        font-size: 13px;
+      }
+
+      .check-row {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        font-weight: 600;
+      }
+
+      .check-icon {
+        width: 18px;
+        height: 18px;
+        border-radius: 50%;
+        background: var(--accent-success);
+        color: var(--bg);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        font-size: 11px;
+      }
+
+      .label-row {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        font-size: 11px;
+        text-transform: uppercase;
+        letter-spacing: 0.08em;
+        color: var(--text-muted);
+        font-weight: 600;
+      }
+
+      .step-list {
+        flex: 1;
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        overflow-y: auto;
+        max-height: 240px;
+      }
+
+      .step-item {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding: 8px 10px;
+        background: var(--bg-elevated);
+        border: 1px solid var(--border);
+        border-radius: 4px;
+        font-family: "JetBrains Mono", monospace;
+        font-size: 12px;
+      }
+
+      .step-item .selector {
+        flex: 1;
+        color: var(--text);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .step-badge {
+        font-family: inherit;
+        background: var(--code-bg);
+        color: var(--text-muted);
+        font-size: 10px;
+        padding: 1px 5px;
+        border-radius: 3px;
+      }
+
+      .step-delete {
+        color: var(--text-muted);
+        cursor: pointer;
+        padding: 0 4px;
+        font-family: inherit;
+      }
+
+      .step-delete:hover {
+        color: var(--text);
+      }
+
+      .action-row {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 8px;
+      }
+
+      .action-row .btn-tertiary {
+        grid-column: span 2;
+        padding-top: 8px;
+        padding-bottom: 8px;
+      }
+
+      .footer-links {
+        display: flex;
+        justify-content: space-between;
+        font-size: 11px;
+        color: var(--text-muted);
+        padding-top: 8px;
+        border-top: 1px solid var(--border);
+      }
+
+      .footer-links a {
+        color: inherit;
+        text-decoration: none;
+      }
+
+      .footer-links a:hover {
+        color: var(--text);
+      }
+
+      .spacer {
+        flex: 1;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="preview-banner">
+      <strong>Static preview:</strong> three popup states rendered with DESIGN.md
+      tokens. The runtime extension renders only one state at a time via
+      <code>popup.ts</code>. Approved mockup:
+      <code>designs/launch-artifacts-20260503/popup-/variant-C.png</code>
+    </div>
+
+    <div class="states-row">
+      <!-- IDLE state -->
+      <div class="state-frame">
+        <div class="state-label">Idle</div>
+        <div class="popup">
+          <div class="popup-header">
+            <div class="wordmark">DemoPilot</div>
+            <div class="icon-btn">⚙</div>
+          </div>
+          <h1 class="h1">Start recording</h1>
+          <button class="btn btn-primary">Start recording</button>
+          <p class="helper-text">
+            Click "Start recording" to capture a step-by-step workflow on this
+            page.
+          </p>
+          <div class="spacer"></div>
+          <div class="footer-links">
+            <a href="#">docs</a>
+            <a href="#">GitHub</a>
+          </div>
+        </div>
+      </div>
+
+      <!-- RECORDING state -->
+      <div class="state-frame">
+        <div class="state-label">Recording</div>
+        <div class="popup">
+          <div class="popup-header">
+            <div class="wordmark">DemoPilot</div>
+            <div class="icon-btn">✕</div>
+          </div>
+          <div class="recording-indicator">
+            <div class="pulse-dot"></div>
+            <span style="color: var(--accent-active)">Recording...</span>
+            <span class="timer">0:07</span>
+          </div>
+          <div class="label-row">
+            <span>Selector</span>
+          </div>
+          <div class="step-list">
+            <div class="step-item">
+              <span class="selector">button#start-button</span>
+            </div>
+            <div class="step-item">
+              <span class="selector">nav.menu-item</span>
+              <span class="step-badge">en</span>
+            </div>
+            <div class="step-item">
+              <span class="selector">input[type="text"]</span>
+            </div>
+          </div>
+          <div class="spacer"></div>
+          <button class="btn btn-primary" style="background: var(--accent-primary)">
+            Stop recording
+          </button>
+        </div>
+      </div>
+
+      <!-- COMPLETE state -->
+      <div class="state-frame">
+        <div class="state-label">Complete</div>
+        <div class="popup">
+          <div class="popup-header">
+            <div class="wordmark">DemoPilot</div>
+            <div class="icon-btn">⚙</div>
+          </div>
+          <div class="check-row">
+            <div class="check-icon">✓</div>
+            <span>7 steps captured</span>
+          </div>
+          <div class="label-row">
+            <span>Steps</span>
+            <a href="#" style="text-transform: none; letter-spacing: 0; color: var(--text-muted); text-decoration: none">edit</a>
+          </div>
+          <div class="step-list">
+            <div class="step-item">
+              <span class="selector">button#start-button</span>
+              <span class="step-delete">✕</span>
+            </div>
+            <div class="step-item">
+              <span class="selector">nav.menu-item</span>
+              <span class="step-delete">✕</span>
+            </div>
+            <div class="step-item">
+              <span class="selector">Enter text</span>
+              <span class="step-delete">✕</span>
+            </div>
+          </div>
+          <div class="spacer"></div>
+          <div class="action-row">
+            <button class="btn btn-primary">Export JSON</button>
+            <button class="btn btn-secondary">Re-record</button>
+            <button class="btn btn-tertiary">Discard</button>
+          </div>
+          <div class="footer-links">
+            <a href="#">docs</a>
+            <a href="#">GitHub</a>
+          </div>
+        </div>
+      </div>
+    </div>
+  </body>
+</html>

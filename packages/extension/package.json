@@ -6,8 +6,8 @@
   "license": "MIT",
   "type": "module",
   "scripts": {
-    "build": "tsc -p tsconfig.json",
-    "dev": "tsc -p tsconfig.json --watch",
+    "build": "node scripts/build.mjs && node scripts/copy-static.mjs",
+    "dev": "node scripts/build.mjs --watch",
     "test": "vitest run --passWithNoTests",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "clean": "rm -rf dist"
@@ -17,6 +17,7 @@
     "@medv/finder": "^4.0.0"
   },
   "devDependencies": {
-    "@types/chrome": "^0.0.275"
+    "@types/chrome": "^0.0.275",
+    "esbuild": "^0.24.0"
   }
 }
