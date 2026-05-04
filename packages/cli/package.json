@@ -1,0 +1,37 @@
+{
+  "name": "demopilot",
+  "version": "0.0.0",
+  "description": "Replay recorded browser workflows into polished demo videos",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "demopilot": "./dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "dev": "tsc -p tsconfig.json --watch",
+    "test": "vitest run",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "clean": "rm -rf dist",
+    "start": "node dist/cli.js"
+  },
+  "dependencies": {
+    "demopilot-shared": "workspace:*",
+    "playwright": "^1.48.0",
+    "ffmpeg-static": "^5.2.0",
+    "commander": "^12.1.0",
+    "openai": "^4.67.0",
+    "escape-html": "^1.0.3"
+  },
+  "devDependencies": {
+    "@types/escape-html": "^1.0.4"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

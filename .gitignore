@@ -1,0 +1,46 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Build artifacts
+dist/
+build/
+*.tsbuildinfo
+
+# Test outputs
+coverage/
+.nyc_output/
+
+# Environment
+.env
+.env.local
+.env.*.local
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE / agent state
+.vscode/
+.idea/
+.claude/
+*.swp
+
+# Recordings (DemoPilot output — local only, never commit)
+*.demopilot.json
+*.report.json
+*-failure.png
+output*.mp4
+output*.html
+output*.webm
+
+# Auth files (Playwright storageState — credentials, never commit)
+.auth/
+auth-*.json
+*-auth.json
+
+# OpenAI API key cache (--ai flag)
+.demopilot/
+
+# Vercel build output
+.vercel/

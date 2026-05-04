@@ -1,0 +1,9 @@
+# Sample recordings live here (D4 from CEO review).
+# Day 8-10: record 5-10 sample workflows on well-known OSS apps and commit
+# them as .demopilot.json files. These ship with the npm package and let
+# new users replay a sample without recording first.
+#
+#   examples/
+#     notion-demo.demopilot.json
+#     gh-cli-demo.demopilot.json
+#     ...

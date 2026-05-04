@@ -1,0 +1,38 @@
+/* See DESIGN.md for the full design system. CSS variables match the extracted
+   palette from the approved landing page mockup (variant C). */
+
+:root {
+  --bg: #121416;
+  --bg-elevated: #1a1c20;
+  --text: #ffffff;
+  --text-muted: #a5a5a5;
+  --accent-primary: #36afff;
+  --accent-active: #ff7d4d;
+  --border: #2a2c30;
+  --code-bg: #0b0d0f;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  width: 380px;
+  min-height: 520px;
+  background: var(--bg);
+  color: var(--text);
+  font-family: "Inter", -apple-system, BlinkMacSystemFont, "Helvetica Neue",
+    sans-serif;
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+#app {
+  padding: 16px;
+}
+
+/* TODO Day 1-2: implement Idle / Recording / Complete state styles per
+   the approved popup mockup (variant C). */
