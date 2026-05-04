@@ -54,8 +54,8 @@ Build a product, grow a business, keep your day job. DemoPilot is for the indie 
 ## Development
 
 ```bash
-git clone https://github.com/demopilot-dev/demopilot
-cd demopilot
+git clone https://github.com/jinweihan-ai/demopilot-dev
+cd demopilot-dev
 pnpm install
 pnpm dev
 ```
