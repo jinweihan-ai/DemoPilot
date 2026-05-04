@@ -1,82 +1,140 @@
 # DemoPilot TODOs
 
-Items deferred from v1 plan-eng-review. Address when first user demand surfaces or when v1 ships.
+Updated 2026-05-04 after the recorder→AI-driven pivot. Pre-pivot TODOs that no longer apply are marked INVALIDATED with the reason. The recorder snapshot lives at git tag `pre-pivot-recorder` if needed.
 
-## 1. Auth state expiration detection (deferred from 6A)
+## ACTIVE — relevant to current architecture
 
-**What:** CLI detects when `--auth-file` cookies are expired and gives a clear error 'auth expired, re-export' instead of running replay that fails on the next selector.
+### 1. GitHub Action for auto-regen on UI change (carries forward from pre-pivot, adapted)
 
-**Why:** Replay against expired auth fails confusingly. The browser sees the Login screen, and the next click `text=My Profile` fails as 'selector not found'. Common occurrence after the auth file ages a few days.
+**What:** Ship a GitHub Action workflow that runs DemoPilot in CI on PR open. Reads the project's stored prompts (`.demopilot/prompts.json` or similar), runs each prompt against the deployed PR preview, posts the resulting MP4 to the PR comment. Demos auto-update when the UI changes.
 
-**Pros:** Better UX when auth ages out (which it always does eventually).
-
-**Cons:** Adds ~2-3 hours. Cookie expiration parsing is timezone-prone.
-
-**Context:** Listed as critical gap in plan-eng-review failure mode table. Cookie objects in Playwright `storageState` have an `expires` field (Unix timestamp). Pre-launch check: if any cookie is expired, abort with clear message.
-
-**Depends on:** v1 ships with `--auth-file` flag (decision 5D). When this TODO is implemented, the check belongs in `packages/cli/src/auth.ts`.
-
----
-
-## 2. chrome.storage.local for cross-restart recording (deferred from 6B)
-
-**What:** Switch step list persistence from `chrome.storage.session` to `chrome.storage.local`. Add a 'Resume recording?' UX in the popup when the user reopens with an unfinished recording.
-
-**Why:** `chrome.storage.session` is wiped on browser restart. If a user records over multiple Chrome sessions (likely for long workflows), steps are lost silently. The plan currently has 'one recording, one session' as an implicit constraint.
-
-**Pros:** No silent data loss on restart. Better long-recording UX.
-
-**Cons:** Requires explicit 'resume vs new' UX decision in the popup. `chrome.storage.local` has a 5MB quota (still plenty for thousands of steps).
-
-**Context:** Critical gap in failure mode table. Outside voice flagged this. v1 documents 'one recording per browser session' as a known limitation.
-
-**Depends on:** Nothing. Can be tackled any time post-v1.
-
----
-
-## 3. Bot detection workarounds (deferred from 6C)
-
-**What:** CLI detects when the target site blocks Playwright (Cloudflare challenge page, Turnstile, distill.io fingerprint, etc.) and surfaces a clear error: 'this site blocks automated browsers; demos may fail'.
-
-**Why:** Some target sites detect Playwright/Puppeteer and serve different content (CAPTCHAs, blank pages, infinite spinners). Replay just hangs and times out.
-
-**Pros:** Clear failure mode. User can retry with `--headed` (visible browser) or use playwright-extra + stealth plugin.
-
-**Cons:** ~1 day of work. Detection itself is heuristic and target sites can evade detection of detection.
-
-**Context:** Most indie SaaS apps for indie hackers don't bot-detect. Cloudflare-protected sites and bank logins do. Document the gotcha in README so users know it's a known issue.
-
-**Depends on:** Nothing. Implementation: add `playwright-extra` + `puppeteer-extra-plugin-stealth` if user opts in via `--stealth` flag.
-
----
-
-## 4. GitHub Action for auto-regen on UI change (deferred from D7 / plan-ceo-review)
-
-**What:** Ship a GitHub Action workflow that runs DemoPilot in CI when a PR is opened. Reads the project's `recording.json` files, runs replay against the deployed PR preview URL, posts the new MP4/HTML to the PR comment. Demos auto-update when UI changes.
-
-**Why:** This is the strategic differentiator vs Loom/Tella/Supademo — they require humans to record, DemoPilot can replay deterministically. Auto-regen is the kind of capability that gets dev tool tweets and validates the "video as CI artifact" thesis.
+**Why:** Original v1.1 differentiator vs Loom/Tella/Supademo — they require humans to record. DemoPilot's AI-drive architecture makes auto-regen on PR a real capability and a build-in-public flex ("every PR gets a fresh demo").
 
 **Pros:**
-- Massive differentiator at v1.1 launch
-- Architecture (CLI + DSL) supports it cleanly
-- Justifies its own launch moment ("DemoPilot now updates demos automatically when you push code")
-- Build-in-public flex: every PR demo is shareable content
+- Differentiator at v1.1 launch
+- AI-drive architecture supports it cleanly (just `demopilot run` in CI with stored prompts)
+- Demos that update themselves is genuinely novel
 
 **Cons:**
-- 3-5 days of build (workflow + Docker image with Playwright + ffmpeg + DemoPilot CLI)
-- Needs PR-preview URL conventions (Vercel, Netlify, custom)
-- Doubles the testable surface (now CI runs + local runs)
+- 3-5 days build (workflow + Docker image with Playwright + DemoPilot CLI + LLM key handling)
+- Cost — every PR triggers LLM calls, can rack up bills
 
-**Context:** Deferred from /plan-ceo-review D7 because v1 needs to prove the core hypothesis (does auto-generated video work on TikTok?) before investing in CI integration. Once v1 has 100+ users, this becomes the v1.1 launch milestone.
+**Context:** Carries from pre-pivot TODO #4. Original concept used recorded JSON; new architecture uses stored prompts. Cleaner because prompts are durable across UI changes (a recorded JSON breaks when selectors change; a prompt like "demo the team-invite flow" is robust).
 
-**Depends on:** v1 shipping and proving format hypothesis. CLI is stable enough to run in CI (no interactive prompts, all flags from env vars).
+**Depends on:** v1 ships and AI-drive proves reliable enough to run unattended in CI.
 
-**Effort estimate (CC+gstack adjusted):** Human team M → with CC: S. ~3 hours of active work.
+**Effort estimate:** Human team M → with CC: S. ~3 hours active work for v1.1.
 
-**Priority:** P2 (post-launch differentiator).
+**Priority:** P2 (v1.1 launch material).
+
+---
+
+### 2. Bot detection workarounds (carries forward from pre-pivot)
+
+**What:** Detect when target site blocks Playwright (Cloudflare challenge, Turnstile, fingerprint detection) and either error gracefully or apply stealth measures (`playwright-extra` + `puppeteer-extra-plugin-stealth`-equivalent).
+
+**Why:** Some target sites detect Playwright via `navigator.webdriver`, CDP presence, font-rendering quirks, etc. Demo runs against these sites hang or show challenge pages instead of actual content.
+
+**Pros:**
+- Unblocks demos on Cloudflare-protected and bank-tier sites
+- Often a single npm package + browser-launch flag
+
+**Cons:**
+- Cat-and-mouse with detection; stealth plugin maintenance is real
+- Some sites consider stealth itself adversarial (terms-of-service issue)
+
+**Context:** v1 ships with basic stealth (`navigator.webdriver` override + `--disable-blink-features=AutomationControlled` per design doc). v1.1 adds full stealth plugin if user demand surfaces.
+
+**Depends on:** Nothing — can land any time post-v1.
+
+**Effort estimate:** Human team S-M → with CC: S. ~2-4 hours.
+
+**Priority:** P2.
+
+---
+
+### 3. Cookie expiration mid-demo detection (NEW from this eng review)
+
+**What:** Detect when the dedicated profile's session cookie for the target domain has expired mid-demo. Currently demos against expired sessions fail confusingly (selector not found because page redirected to login).
+
+**Why:** Profiles age. Cookies expire. A demo started against a stale profile fails partway through with "selector not found" instead of "your session expired, please re-log in."
+
+**Pros:**
+- Better UX on profile staleness
+- Can trigger the pre-flight headed login flow on expired sessions
+
+**Cons:**
+- Cookie-expiration heuristic varies per domain
+- Adds latency to every run (pre-flight cookie check)
+
+**Context:** Eng review failure-mode table flagged this as a critical gap. v1 ships without detection; document the limitation. v1.1 adds cookie validity check at run start with fallback to pre-flight login flow.
+
+**Depends on:** Nothing.
+
+**Effort estimate:** Human team S → with CC: S. ~1-2 hours.
+
+**Priority:** P2.
+
+---
+
+### 4. Inline video preview in side panel (NEW from this eng review)
+
+**What:** v1 ships with a download link in the side panel after demo completion. v1.1 should add inline preview (video element rendered in side panel before download).
+
+**Why:** Better feedback loop — user immediately sees if the demo is good before deciding to download or re-run with a different prompt.
+
+**Pros:** Tighter iteration cycle; matches Loom/Tella UX expectations.
+
+**Cons:** Side panel video controls + buffering UX work; Chrome extensions have limits on inline video sources (need `data:` URLs or extension-served URLs).
+
+**Context:** Cut from v1 scope per eng review prior session (SSE → polling, inline preview → download link). Reasonable tradeoff for shipping v1; v1.1 should restore.
+
+**Depends on:** v1 ships.
+
+**Effort estimate:** Human team S → with CC: XS. ~30 minutes.
+
+**Priority:** P3.
+
+---
+
+### 5. Cost reporting accuracy across providers (NEW from this eng review)
+
+**What:** v1 displays estimated + actual cost per demo. The published API rates change. Need a small rate-config file (`packages/shared/src/llm-rates.ts`) that gets updated periodically. Optional automation: check published rate via API or scrape on each release.
+
+**Why:** Stale rates show wrong costs to users → trust hit.
+
+**Pros:** Maintains BYO-key transparency long-term.
+
+**Cons:** Maintenance overhead.
+
+**Context:** Eng review issue 4A added cost reporting. This TODO is the maintenance debt of that decision.
+
+**Depends on:** v1 ships with cost reporting.
+
+**Effort estimate:** Human team XS → with CC: XS. Update rates quarterly.
+
+**Priority:** P3.
+
+---
+
+## INVALIDATED — pre-pivot TODOs no longer relevant
+
+### ~~1. Auth state expiration detection~~ INVALIDATED 2026-05-04
+
+**Original concern:** CLI detects expired `--auth-file` cookies before launching Playwright.
+
+**Why invalidated:** The pivot dropped `--auth-file` (cookie export) entirely in favor of dedicated `~/.demopilot/profile`. The dedicated profile owns its own auth lifecycle. Mid-demo cookie expiration is a different concern, captured in active TODO #3 above.
+
+---
+
+### ~~2. chrome.storage.local for cross-restart recording~~ INVALIDATED 2026-05-04
+
+**Original concern:** Step list lost when Chrome restarts mid-recording.
+
+**Why invalidated:** No recording in the new architecture. AI drives the demo from a single instruction; no step list to persist. Concept doesn't apply.
 
 ---
 
 ## Tracking provenance
 
-These TODOs were captured during /plan-eng-review on 2026-05-03 (TODOs 1-3) and /plan-ceo-review on 2026-05-03 (TODO 4). Outside voice findings contributed. The full plan review sessions are recorded in `~/.gstack/projects/DemoPilot/`.
+These TODOs were captured during /plan-eng-review on 2026-05-04 (post-pivot session). The pre-pivot recorder version is preserved at git tag `pre-pivot-recorder`. Original eng review for the recorder was on 2026-05-03; some items carried forward, some invalidated by the pivot. Full session record at `~/.gstack/projects/DemoPilot/`.
