@@ -13,8 +13,7 @@
     "clean": "rm -rf dist"
   },
   "dependencies": {
-    "demopilot-shared": "workspace:*",
-    "@medv/finder": "^4.0.0"
+    "demopilot-shared": "workspace:*"
   },
   "devDependencies": {
     "@types/chrome": "^0.0.275",
