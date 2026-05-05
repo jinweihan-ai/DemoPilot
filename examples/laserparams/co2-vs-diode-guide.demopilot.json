@@ -1,0 +1,17 @@
+[
+  { "action": "navigate", "url": "https://laserparams.com", "intent": "Open LaserParams" },
+  { "action": "wait", "ms": 1200, "intent": "" },
+  { "action": "scroll", "direction": "down", "amount": 600, "intent": "Find the Laser Guides section" },
+  { "action": "wait", "ms": 600, "intent": "" },
+  { "action": "click", "selector": "text=CO2 vs Diode", "intent": "Open the CO2 vs Diode guide" },
+  { "action": "wait", "ms": 2000, "intent": "Read the intro" },
+  { "action": "scroll", "direction": "down", "amount": 500, "intent": "Side-by-side comparison" },
+  { "action": "wait", "ms": 2000, "intent": "" },
+  { "action": "scroll", "direction": "down", "amount": 600, "intent": "When to choose a CO2 laser" },
+  { "action": "wait", "ms": 2000, "intent": "" },
+  { "action": "scroll", "direction": "down", "amount": 600, "intent": "Material compatibility matrix" },
+  { "action": "wait", "ms": 2000, "intent": "" },
+  { "action": "scroll", "direction": "down", "amount": 600, "intent": "Cost of ownership" },
+  { "action": "wait", "ms": 2000, "intent": "" },
+  { "action": "done", "intent": "" }
+]
