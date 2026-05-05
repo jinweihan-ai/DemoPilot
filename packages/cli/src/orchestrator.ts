@@ -1,71 +1,175 @@
 // The agent loop. Owns Playwright, drives the LLM client + cinematographer,
 // produces the final mp4.
 //
-// Eng review architecture (post-pivot):
-//   1. Acquire profile lock at ~/.demopilot/profile/.demopilot.lock
-//   2. Launch Playwright with userDataDir = dedicated profile (headed first
-//      run on a domain, headless if logged in)
-//   3. Navigate to target URL
-//   4. Pre-flight login check via profile.isLoggedIn / profile.ensureLoggedIn
-//   5. Install cinematographer (cursor overlay init script)
-//   6. Start Playwright video recording
-//   7. Agent loop:
-//        a. Capture screenshot + page URL
-//        b. llmClient.nextAction({goal, pageUrl, screenshotPng, history})
-//        c. cinematographer.perform(page, action) — animate + execute
-//        d. Append to history
-//        e. Loop until action.action === 'done' or hard step cap (default 30)
-//   8. Stop recording (Playwright produces .webm)
-//   9. ffmpegPipeline.encodeVideo({webm, mp4, timeline, format})
-//   10. Release profile lock
-//   11. Return mp4 path + cost summary
+// Day 1 (now): scripted action mode. Takes a hardcoded action list (from
+// --script JSON), launches Playwright, runs each action with cinematography,
+// saves a webm. No LLM yet.
+//
+// Day 2: ffmpeg post-processing (caption burn).
+// Days 3-7: LLM agent loop replaces scripted mode; daemon shell wraps this.
 
+import { mkdir, readFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import type { Action, ActionTiming } from "demopilot-shared";
+import { DemoPilotError } from "demopilot-shared";
+import { chromium, type BrowserContext, type Page } from "playwright";
+import { createCinematographer } from "./cinematographer.js";
 
 export interface RunRequest {
-  /** Natural-language instruction from the user. */
+  /** Natural-language goal. Day 1: used only as a label, not consumed. */
   goal: string;
-  /** Target SaaS URL. */
-  targetUrl: string;
-  /** Output format. v1: "youtube". TikTok 9:16 deferred. */
-  format: "youtube" | "tiktok";
-  /** Output file path (mp4). */
+  /** Output mp4 path (or webm in Day 1, before ffmpeg pipeline lands). */
   outputPath: string;
+  /** Output format. v1: "youtube" only. */
+  format: "youtube" | "tiktok";
   /** Override profile dir. Default: ~/.demopilot/profile. */
   profileDir?: string;
   /** Hard cap on agent-loop iterations. Default 30. */
   maxSteps?: number;
+  /**
+   * Day 1 only: hardcoded action script. Bypasses LLM. Used to validate
+   * the cinematography moat before integrating the agent loop.
+   */
+  scriptedActions?: ReadonlyArray<Action>;
 }
 
 export interface RunResult {
-  mp4Path: string;
+  /** Path to the produced video file (.webm in Day 1, .mp4 in Day 2+). */
+  videoPath: string;
   /** Total wall-clock time of the run in seconds. */
   durationSeconds: number;
   /** Per-action timing for debugging / progress UI. */
   timeline: ReadonlyArray<ActionTiming>;
-  /** Cost breakdown for BYO-key transparency (eng review 4A). */
-  cost: {
-    inputTokens: number;
-    outputTokens: number;
-    usd: number;
-    modelId: string;
-  };
 }
 
-/**
- * Run a demo end-to-end. Single entry point used by both:
- *   - the CLI (`demopilot run`) directly
- *   - the daemon's HTTP /run handler (v1)
- *
- * Throws DemoPilotError on any structured failure (selector not found,
- * profile locked, login timeout, ffmpeg failure, etc). Caller serializes
- * to JSON for HTTP transport.
- *
- * TODO Day 1: implement skeleton (lock + Playwright launch + agent loop)
- * TODO Day 2: integrate cinematographer + ffmpeg pipeline
- */
+const DEFAULT_PROFILE_DIR = join(homedir(), ".demopilot", "profile");
+
+const VIEWPORT_BY_FORMAT = {
+  youtube: { width: 1280, height: 720 },
+  tiktok: { width: 405, height: 720 },
+} as const;
+
 export async function runDemo(request: RunRequest): Promise<RunResult> {
-  // TODO Day 1-2: implement
-  throw new Error("runDemo not yet implemented");
-  void request;
+  if (!request.scriptedActions || request.scriptedActions.length === 0) {
+    throw new DemoPilotError({
+      code: "UNSUPPORTED_ACTION",
+      userMessage:
+        "Day 1 requires --script <actions.json>. LLM agent loop ships Day 2.",
+      retryHint: "never",
+    });
+  }
+
+  const profileDir = request.profileDir ?? DEFAULT_PROFILE_DIR;
+  const viewport = VIEWPORT_BY_FORMAT[request.format];
+  const startedAt = Date.now();
+
+  await mkdir(profileDir, { recursive: true });
+  await mkdir(dirname(resolve(request.outputPath)), { recursive: true });
+
+  // Playwright records video into a directory. We collect the produced webm
+  // and rename it to the requested output path after closing the context.
+  const videoDir = join(profileDir, "..", "videos", `${Date.now()}`);
+  await mkdir(videoDir, { recursive: true });
+
+  let context: BrowserContext | null = null;
+
+  try {
+    // Use launchPersistentContext so the dedicated profile owns its own
+    // session lifecycle (cookies, localStorage). Headed mode is the v1
+    // default per design — user sees the demo running. headless is also
+    // fine for v0 smoke tests.
+    context = await chromium.launchPersistentContext(profileDir, {
+      headless: process.env["DEMOPILOT_HEADLESS"] === "1",
+      viewport,
+      recordVideo: { dir: videoDir, size: viewport },
+      args: [
+        "--disable-blink-features=AutomationControlled",
+        // Keep the install banner clean; not strictly necessary.
+        "--no-default-browser-check",
+        "--no-first-run",
+      ],
+      ignoreDefaultArgs: ["--enable-automation"],
+    });
+
+    // Hide the navigator.webdriver flag for basic stealth (eng review 1A
+    // stealth config; full stealth plugin is TODO #2).
+    await context.addInitScript(() => {
+      Object.defineProperty(navigator, "webdriver", { get: () => undefined });
+    });
+
+    // Surface page-side errors and console output to the CLI for debugging.
+    if (process.env["DEMOPILOT_DEBUG"] === "1") {
+      const wirePage = (p: Page): void => {
+        p.on("console", (msg) =>
+          console.log("[page console]", msg.type(), msg.text()),
+        );
+        p.on("pageerror", (err) =>
+          console.error("[page error]", err.message),
+        );
+      };
+      context.on("page", wirePage);
+      // Also hook the existing initial page.
+      for (const p of context.pages()) wirePage(p);
+    }
+
+    const cinematographer = createCinematographer();
+    // Register the cursor init script BEFORE any page navigation so it
+    // injects on the first goto. addInitScript on the context applies to
+    // every page in it.
+    await cinematographer.install(context);
+
+    const page: Page =
+      context.pages()[0] ?? (await context.newPage());
+
+    for (const action of request.scriptedActions) {
+      await cinematographer.perform(page, action);
+      if (action.action === "done") break;
+    }
+
+    // Closing the context flushes the video to disk.
+    await context.close();
+    context = null;
+
+    // Find the generated webm. Playwright names it deterministically per
+    // Page; in practice with one page it's the only file in videoDir.
+    const { readdir, rename } = await import("node:fs/promises");
+    const files = await readdir(videoDir);
+    const webm = files.find((f) => f.endsWith(".webm"));
+    if (!webm) {
+      throw new DemoPilotError({
+        code: "FFMPEG_FAILED",
+        userMessage:
+          "Playwright did not produce a video file. Recording may have failed.",
+        retryHint: "manual",
+      });
+    }
+
+    // For Day 1, output the webm directly. Day 2 adds ffmpeg transcode +
+    // caption burn-in to produce the .mp4.
+    const finalPath = resolve(request.outputPath);
+    await rename(join(videoDir, webm), finalPath);
+
+    return {
+      videoPath: finalPath,
+      durationSeconds: (Date.now() - startedAt) / 1000,
+      timeline: cinematographer.getTimeline(),
+    };
+  } finally {
+    if (context) {
+      await context.close().catch(() => {});
+    }
+  }
+}
+
+/** Load and parse an action script JSON file. */
+export async function loadActionScript(
+  path: string,
+): Promise<ReadonlyArray<Action>> {
+  const raw = await readFile(resolve(path), "utf8");
+  const parsed = JSON.parse(raw);
+  if (!Array.isArray(parsed)) {
+    throw new Error("Action script must be a JSON array of Action objects");
+  }
+  return parsed as Action[];
 }

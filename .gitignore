@@ -44,3 +44,4 @@ auth-*.json
 
 # Vercel build output
 .vercel/
+.gstack/

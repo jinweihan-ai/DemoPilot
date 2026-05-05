@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 import { Command } from "commander";
+import { DemoPilotError } from "demopilot-shared";
+import { loadActionScript, runDemo } from "./orchestrator.js";
 
 const program = new Command();
 
@@ -10,46 +12,113 @@ program
   )
   .version("0.0.0");
 
-// `demopilot run "<goal>" --url <url> --out <path>` — one-shot demo
-// (used by Day-1-2 CLI prototype, also by the daemon under the hood)
+// `demopilot run "<goal>" --script <actions.json> --out demo.webm`
+//
+// Day 1: --script JSON drives the demo (LLM agent loop ships Day 2+).
+// `goal` is currently a label only.
 program
   .command("run")
-  .description("Run a demo end-to-end and produce an MP4.")
+  .description("Run a demo end-to-end and produce a video.")
   .argument("<goal>", "natural-language description of the workflow to demo")
-  .option("--url <url>", "target SaaS URL (must already exist in your DemoPilot profile)")
-  .option("--out <path>", "output mp4 path", "demo.mp4")
-  .option("--format <preset>", "output format: youtube | tiktok", "youtube")
-  .option("--profile <dir>", "DemoPilot Chrome profile dir", undefined)
-  .option("--max-steps <n>", "hard cap on agent-loop iterations", "30")
-  .action(async (goal: string, opts: Record<string, string>) => {
-    // TODO Day 1: dispatch to orchestrator.runDemo
-    console.log("[demopilot] run", { goal, ...opts });
-    console.log("[demopilot] orchestrator not yet implemented — see DESIGN.md");
-    process.exit(0);
-  });
+  .option(
+    "--script <path>",
+    "path to a JSON file containing an array of Actions (Day 1 mode)",
+  )
+  .option("--out <path>", "output video path", "demo.webm")
+  .option("--format <preset>", "youtube | tiktok", "youtube")
+  .option("--profile <dir>", "DemoPilot Chrome profile dir")
+  .action(
+    async (
+      goal: string,
+      opts: {
+        script?: string;
+        out: string;
+        format: "youtube" | "tiktok";
+        profile?: string;
+      },
+    ) => {
+      try {
+        if (!opts.script) {
+          console.error(
+            "[demopilot] Day 1 requires --script <actions.json>. LLM mode ships Day 2.",
+          );
+          process.exit(2);
+        }
+        const actions = await loadActionScript(opts.script);
+        console.log(
+          `[demopilot] running ${actions.length} actions for "${goal}"…`,
+        );
+        const result = await runDemo({
+          goal,
+          outputPath: opts.out,
+          format: opts.format,
+          profileDir: opts.profile,
+          scriptedActions: actions,
+        });
+        console.log(
+          `[demopilot] done in ${result.durationSeconds.toFixed(1)}s → ${result.videoPath}`,
+        );
+        for (const t of result.timeline) {
+          const ms = (t.endMs - t.startMs).toFixed(0);
+          const label = describeAction(t.action);
+          const mark = t.success ? "✓" : "✗";
+          console.log(`  ${mark} ${label} (${ms}ms)`);
+        }
+      } catch (err) {
+        if (DemoPilotError.isDemoPilotError(err)) {
+          console.error(`[demopilot] ${err.code}: ${err.userMessage}`);
+          if (err.context) console.error("  context:", err.context);
+        } else {
+          console.error("[demopilot] error:", err);
+        }
+        process.exit(1);
+      }
+    },
+  );
 
-// `demopilot serve` — start the long-running daemon (v1)
+// `demopilot serve` — stub for Days 3-7.
 program
   .command("serve")
   .description("Start the DemoPilot daemon (v1, called by the extension's native host).")
   .option("--port <n>", "preferred port (falls back to next free)", "7321")
   .option("--secret <s>", "shared secret for auth (set by native host)")
   .action(async (opts: Record<string, string>) => {
-    // TODO Days 3-7 (v1): dispatch to daemon.start
     console.log("[demopilot] serve not yet implemented (v1, Days 3-7)");
     console.log(opts);
     process.exit(0);
   });
 
-// `demopilot install` — write the native messaging host manifest
+// `demopilot install` — stub for Days 3-7.
 program
   .command("install")
   .description("Install the native messaging host (one-time, per Chrome profile).")
   .action(async () => {
-    // TODO Days 3-7 (v1): write platform-specific NMH manifest
     console.log("[demopilot] install not yet implemented (v1)");
     process.exit(0);
   });
+
+function describeAction(action: import("demopilot-shared").Action): string {
+  switch (action.action) {
+    case "click":
+      return `click ${action.selector}`;
+    case "type":
+      return `type "${action.value}" into ${action.selector}`;
+    case "scroll":
+      return `scroll ${action.direction} ${action.amount}px`;
+    case "hover":
+      return `hover ${action.selector}`;
+    case "navigate":
+      return `navigate ${action.url}`;
+    case "wait":
+      return `wait ${action.ms}ms`;
+    case "select":
+      return `select ${action.value} in ${action.selector}`;
+    case "key":
+      return `press ${action.key}`;
+    case "done":
+      return "done";
+  }
+}
 
 program.parseAsync(process.argv).catch((err) => {
   console.error(err);
