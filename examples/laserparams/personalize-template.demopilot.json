@@ -1,0 +1,21 @@
+[
+  { "action": "navigate", "url": "https://laserparams.com/personalize", "intent": "Open the Personalize tool" },
+  { "action": "wait", "ms": 1500, "intent": "" },
+  { "action": "click", "selector": "text=Classic Farmhouse", "intent": "Pick the Classic Farmhouse template" },
+  { "action": "wait", "ms": 1200, "intent": "" },
+  { "action": "click", "selector": "button:has-text(\"FamilyName\")", "intent": "Tag the FamilyName text element" },
+  { "action": "wait", "ms": 800, "intent": "" },
+  { "action": "type", "selector": "input[placeholder*=\"Field name\"]", "value": "Family Name", "intent": "Name the field" },
+  { "action": "wait", "ms": 500, "intent": "" },
+  { "action": "click", "selector": "button:text-is(\"Tag\")", "intent": "Tag it" },
+  { "action": "wait", "ms": 1000, "intent": "" },
+  { "action": "click", "selector": "button:has-text(\"No font\")", "intent": "Pick a font for this field" },
+  { "action": "wait", "ms": 700, "intent": "" },
+  { "action": "click", "selector": "button:has-text(\"Great Vibes\"):not(:has-text(\"Hello World\"))", "intent": "Choose Great Vibes" },
+  { "action": "wait", "ms": 700, "intent": "" },
+  { "action": "type", "selector": "input[placeholder=\"FamilyName\"]", "value": "Anderson", "intent": "Type the family name" },
+  { "action": "wait", "ms": 800, "intent": "" },
+  { "action": "click", "selector": "button:has-text(\"Download SVG\")", "intent": "Download the personalized SVG" },
+  { "action": "wait", "ms": 2000, "intent": "Saving to Desktop" },
+  { "action": "done", "intent": "" }
+]

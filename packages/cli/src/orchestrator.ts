@@ -33,6 +33,12 @@ export interface RunRequest {
    * the cinematography moat before integrating the agent loop.
    */
   scriptedActions?: ReadonlyArray<Action>;
+  /**
+   * Directory to save downloaded files into. Default: ~/Desktop. Any
+   * download event triggered during the run is captured + saved here
+   * with its suggested filename. Set to `null` to ignore downloads.
+   */
+  downloadDir?: string | null;
 }
 
 export interface RunResult {
@@ -42,6 +48,8 @@ export interface RunResult {
   durationSeconds: number;
   /** Per-action timing for debugging / progress UI. */
   timeline: ReadonlyArray<ActionTiming>;
+  /** Files downloaded during the run, saved to downloadDir. */
+  downloads: ReadonlyArray<{ filename: string; savedTo: string }>;
 }
 
 const DEFAULT_PROFILE_DIR = join(homedir(), ".demopilot", "profile");
@@ -98,6 +106,33 @@ export async function runDemo(request: RunRequest): Promise<RunResult> {
     await context.addInitScript(() => {
       Object.defineProperty(navigator, "webdriver", { get: () => undefined });
     });
+
+    // Capture downloads to the configured directory. Default: ~/Desktop.
+    // Set downloadDir = null to ignore downloads entirely.
+    // Note: `download` events fire on Page, not BrowserContext, so we hook
+    // every page in the context (current + future).
+    const downloads: Array<{ filename: string; savedTo: string }> = [];
+    const downloadDir =
+      request.downloadDir === null
+        ? null
+        : request.downloadDir ?? join(homedir(), "Desktop");
+    if (downloadDir !== null) {
+      await mkdir(downloadDir, { recursive: true });
+      const wireDownloads = (p: Page): void => {
+        p.on("download", async (download) => {
+          try {
+            const filename = download.suggestedFilename();
+            const savedTo = join(downloadDir, filename);
+            await download.saveAs(savedTo);
+            downloads.push({ filename, savedTo });
+          } catch {
+            // Best-effort; don't fail the run on a download save error.
+          }
+        });
+      };
+      context.on("page", wireDownloads);
+      for (const p of context.pages()) wireDownloads(p);
+    }
 
     // Surface page-side errors and console output to the CLI for debugging.
     if (process.env["DEMOPILOT_DEBUG"] === "1") {
@@ -175,6 +210,7 @@ export async function runDemo(request: RunRequest): Promise<RunResult> {
       videoPath: finalPath,
       durationSeconds: (Date.now() - startedAt) / 1000,
       timeline,
+      downloads,
     };
   } finally {
     if (context) {

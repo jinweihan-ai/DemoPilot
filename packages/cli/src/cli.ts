@@ -27,6 +27,10 @@ program
   .option("--out <path>", "output video path", "demo.webm")
   .option("--format <preset>", "youtube | tiktok", "youtube")
   .option("--profile <dir>", "DemoPilot Chrome profile dir")
+  .option(
+    "--download-dir <dir>",
+    "where to save files downloaded during the demo (default: ~/Desktop)",
+  )
   .action(
     async (
       goal: string,
@@ -35,6 +39,7 @@ program
         out: string;
         format: "youtube" | "tiktok";
         profile?: string;
+        downloadDir?: string;
       },
     ) => {
       try {
@@ -54,6 +59,7 @@ program
           format: opts.format,
           profileDir: opts.profile,
           scriptedActions: actions,
+          ...(opts.downloadDir !== undefined && { downloadDir: opts.downloadDir }),
         });
         console.log(
           `[demopilot] done in ${result.durationSeconds.toFixed(1)}s → ${result.videoPath}`,
@@ -63,6 +69,9 @@ program
           const label = describeAction(t.action);
           const mark = t.success ? "✓" : "✗";
           console.log(`  ${mark} ${label} (${ms}ms)`);
+        }
+        for (const d of result.downloads) {
+          console.log(`  ↓ saved ${d.filename} → ${d.savedTo}`);
         }
       } catch (err) {
         if (DemoPilotError.isDemoPilotError(err)) {
