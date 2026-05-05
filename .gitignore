@@ -28,7 +28,8 @@ Thumbs.db
 
 # Recordings (DemoPilot output — local only, never commit)
 *.demopilot.json
-!examples/**/*.demopilot.json    # …except bundled examples
+# Exception: bundled example recordings ship with the repo
+!examples/**/*.demopilot.json
 *.report.json
 *-failure.png
 output*.mp4

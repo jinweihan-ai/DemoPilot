@@ -1,0 +1,59 @@
+[
+  {
+    "action": "navigate",
+    "url": "https://laserparams.com",
+    "intent": "Open LaserParams"
+  },
+  {
+    "action": "wait",
+    "ms": 1500,
+    "intent": ""
+  },
+  {
+    "action": "select",
+    "selector": ":nth-match(select, 1)",
+    "value": "xTool S1 40W",
+    "intent": "Pick the xTool S1 40W laser"
+  },
+  {
+    "action": "wait",
+    "ms": 600,
+    "intent": ""
+  },
+  {
+    "action": "select",
+    "selector": ":nth-match(select, 2)",
+    "value": "Basswood",
+    "intent": "Material: Basswood"
+  },
+  {
+    "action": "wait",
+    "ms": 600,
+    "intent": ""
+  },
+  {
+    "action": "type",
+    "selector": "input[placeholder=\"e.g. 3\"]",
+    "value": "3",
+    "intent": "Thickness: 3mm"
+  },
+  {
+    "action": "wait",
+    "ms": 500,
+    "intent": ""
+  },
+  {
+    "action": "click",
+    "selector": "text=Get Settings",
+    "intent": "Calculate recommended settings"
+  },
+  {
+    "action": "wait",
+    "ms": 3000,
+    "intent": "Read the recommended speed and power"
+  },
+  {
+    "action": "done",
+    "intent": ""
+  }
+]
