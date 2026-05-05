@@ -8,13 +8,14 @@
 // Day 2: ffmpeg post-processing (caption burn).
 // Days 3-7: LLM agent loop replaces scripted mode; daemon shell wraps this.
 
-import { mkdir, readFile } from "node:fs/promises";
+import { mkdir, readFile, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import type { Action, ActionTiming } from "demopilot-shared";
 import { DemoPilotError } from "demopilot-shared";
 import { chromium, type BrowserContext, type Page } from "playwright";
 import { createCinematographer } from "./cinematographer.js";
+import { encodeVideo } from "./ffmpeg-pipeline.js";
 
 export interface RunRequest {
   /** Natural-language goal. Day 1: used only as a label, not consumed. */
@@ -133,7 +134,7 @@ export async function runDemo(request: RunRequest): Promise<RunResult> {
 
     // Find the generated webm. Playwright names it deterministically per
     // Page; in practice with one page it's the only file in videoDir.
-    const { readdir, rename } = await import("node:fs/promises");
+    const { readdir } = await import("node:fs/promises");
     const files = await readdir(videoDir);
     const webm = files.find((f) => f.endsWith(".webm"));
     if (!webm) {
@@ -145,15 +146,35 @@ export async function runDemo(request: RunRequest): Promise<RunResult> {
       });
     }
 
-    // For Day 1, output the webm directly. Day 2 adds ffmpeg transcode +
-    // caption burn-in to produce the .mp4.
+    const webmPath = join(videoDir, webm);
     const finalPath = resolve(request.outputPath);
-    await rename(join(videoDir, webm), finalPath);
+    const timeline = cinematographer.getTimeline();
+
+    // ffmpeg pass: webm → mp4 with drawtext caption burn (eng review 2A
+    // for caption sanitization, format-specific bitrates).
+    if (finalPath.endsWith(".webm")) {
+      // Caller wants the raw webm (no ffmpeg pass). Day 1 default for
+      // smoke testing.
+      const { rename } = await import("node:fs/promises");
+      await rename(webmPath, finalPath);
+    } else {
+      await encodeVideo({
+        webmPath,
+        mp4Path: finalPath,
+        timeline,
+        format: request.format,
+      });
+      // Clean up the source webm now that we have the mp4.
+      await rm(webmPath, { force: true }).catch(() => {});
+    }
+
+    // Best-effort cleanup of the per-run video directory.
+    await rm(videoDir, { recursive: true, force: true }).catch(() => {});
 
     return {
       videoPath: finalPath,
       durationSeconds: (Date.now() - startedAt) / 1000,
-      timeline: cinematographer.getTimeline(),
+      timeline,
     };
   } finally {
     if (context) {

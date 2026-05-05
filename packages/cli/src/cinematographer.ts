@@ -205,20 +205,26 @@ class CinematographerImpl implements Cinematographer {
         case "click":
           await this.performClick(page, action.selector);
           break;
+        case "type":
+          await this.performType(page, action.selector, action.value);
+          break;
+        case "scroll":
+          await this.performScroll(page, action.direction, action.amount);
+          break;
+        case "hover":
+          await this.performHover(page, action.selector);
+          break;
         case "navigate":
           await this.performNavigate(page, action.url);
           break;
         case "wait":
           await page.waitForTimeout(action.ms);
           break;
-        case "type":
-        case "scroll":
-        case "hover":
         case "select":
+          await this.performSelect(page, action.selector, action.value);
+          break;
         case "key":
-          // Day 2: implement these. For Day 1, skip with a noop pause so
-          // the test script can include them without crashing.
-          await page.waitForTimeout(this.config.postActionMs);
+          await this.performKey(page, action.key, action.selector);
           break;
         case "done":
           // No-op; signals end of demo.
@@ -246,6 +252,119 @@ class CinematographerImpl implements Cinematographer {
   }
 
   private async performClick(page: Page, selector: string): Promise<void> {
+    const locator = await this.locateAndAnimateTo(page, selector);
+
+    // Trigger ripple at the target. Read its center one more time in case
+    // the page shifted between animateTo and now.
+    const box = await locator.boundingBox();
+    if (box) {
+      const x = Math.round(box.x + box.width / 2);
+      const y = Math.round(box.y + box.height / 2);
+      await page.evaluate(
+        ({ x, y }) => {
+          const w = globalThis as unknown as {
+            __demopilotCursor: { ripple(x: number, y: number): void };
+          };
+          w.__demopilotCursor.ripple(x, y);
+        },
+        { x, y },
+      );
+    }
+
+    await locator.click({ timeout: 5000 });
+    await page.waitForTimeout(this.config.postActionMs);
+  }
+
+  private async performNavigate(page: Page, url: string): Promise<void> {
+    await page.goto(url, { waitUntil: "domcontentloaded", timeout: 15000 });
+    // Cursor survives via addInitScript reinjection. Brief pause for first paint.
+    await page.waitForTimeout(this.config.postActionMs);
+  }
+
+  private async performType(
+    page: Page,
+    selector: string,
+    value: string,
+  ): Promise<void> {
+    const locator = await this.locateAndAnimateTo(page, selector);
+
+    // Click the field first so it has focus.
+    await locator.click({ timeout: 5000 });
+    await page.waitForTimeout(150);
+
+    // page.type emits real key events with delay between chars — looks
+    // human-paced in the recording. ~50ms per char is a comfortable speed.
+    await locator.pressSequentially(value, { delay: 50 });
+
+    await page.waitForTimeout(this.config.postActionMs);
+  }
+
+  private async performHover(page: Page, selector: string): Promise<void> {
+    const locator = await this.locateAndAnimateTo(page, selector);
+    await locator.hover({ timeout: 5000 });
+    await page.waitForTimeout(this.config.postActionMs);
+  }
+
+  private async performSelect(
+    page: Page,
+    selector: string,
+    value: string,
+  ): Promise<void> {
+    const locator = await this.locateAndAnimateTo(page, selector);
+    await locator.selectOption(value, { timeout: 5000 });
+    await page.waitForTimeout(this.config.postActionMs);
+  }
+
+  private async performKey(
+    page: Page,
+    key: string,
+    selector?: string,
+  ): Promise<void> {
+    if (selector) {
+      const locator = await this.locateAndAnimateTo(page, selector);
+      await locator.focus();
+    }
+    await page.waitForTimeout(150);
+    await page.keyboard.press(key);
+    await page.waitForTimeout(this.config.postActionMs);
+  }
+
+  private async performScroll(
+    page: Page,
+    direction: "up" | "down" | "left" | "right",
+    amount: number,
+  ): Promise<void> {
+    // Cursor stays put for scroll; the page moves. Animate the scroll
+    // smoothly via window.scrollBy with behavior:smooth.
+    const delta = { x: 0, y: 0 };
+    if (direction === "down") delta.y = amount;
+    else if (direction === "up") delta.y = -amount;
+    else if (direction === "right") delta.x = amount;
+    else delta.x = -amount;
+
+    await page.evaluate(
+      ({ x, y }) => {
+        const w = globalThis as unknown as {
+          scrollBy(opts: { left: number; top: number; behavior: "smooth" | "auto" }): void;
+        };
+        w.scrollBy({ left: x, top: y, behavior: "smooth" });
+      },
+      delta,
+    );
+    // Smooth scroll takes ~500ms; wait for it to settle.
+    await page.waitForTimeout(700);
+    await page.waitForTimeout(this.config.postActionMs);
+  }
+
+  /**
+   * Resolve a selector, scroll into view if needed, animate the cursor to
+   * its center, and wait for the cursor animation + dwell. Returns the
+   * locator so the caller can issue the actual interaction.
+   */
+  private async locateAndAnimateTo(
+    page: Page,
+    selector: string,
+  ): Promise<import("playwright").Locator> {
     const locator = page.locator(selector).first();
 
     try {
@@ -257,8 +376,6 @@ class CinematographerImpl implements Cinematographer {
       throw Errors.selectorNotFound(selector, this.timeline.length);
     }
 
-    // Bring target into view if it's offscreen — the cursor animation only
-    // looks right against a visible target.
     await locator.scrollIntoViewIfNeeded({ timeout: 2000 }).catch(() => {});
 
     const box = await locator.boundingBox();
@@ -267,8 +384,6 @@ class CinematographerImpl implements Cinematographer {
     const targetX = Math.round(box.x + box.width / 2);
     const targetY = Math.round(box.y + box.height / 2);
 
-    // Animate cursor to target. The callback runs in the browser, where
-    // window.__demopilotCursor was attached by the init script.
     await page.evaluate(
       ({ x, y, ms }) => {
         const w = globalThis as unknown as {
@@ -279,31 +394,11 @@ class CinematographerImpl implements Cinematographer {
       { x: targetX, y: targetY, ms: this.config.cursorAnimationMs },
     );
 
-    // Wait for animation + dwell.
-    await page.waitForTimeout(this.config.cursorAnimationMs + this.config.dwellMs);
-
-    // Trigger ripple.
-    await page.evaluate(
-      ({ x, y }) => {
-        const w = globalThis as unknown as {
-          __demopilotCursor: { ripple(x: number, y: number): void };
-        };
-        w.__demopilotCursor.ripple(x, y);
-      },
-      { x: targetX, y: targetY },
+    await page.waitForTimeout(
+      this.config.cursorAnimationMs + this.config.dwellMs,
     );
 
-    // Actually click.
-    await locator.click({ timeout: 5000 });
-
-    // Post-action pause so the viewer registers what happened.
-    await page.waitForTimeout(this.config.postActionMs);
-  }
-
-  private async performNavigate(page: Page, url: string): Promise<void> {
-    await page.goto(url, { waitUntil: "domcontentloaded", timeout: 15000 });
-    // Cursor survives via addInitScript reinjection. Brief pause for first paint.
-    await page.waitForTimeout(this.config.postActionMs);
+    return locator;
   }
 }
 
