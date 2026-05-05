@@ -12,10 +12,11 @@ import { mkdir, readFile, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import type { Action, ActionTiming } from "demopilot-shared";
-import { DemoPilotError } from "demopilot-shared";
+import { costUsd, DemoPilotError } from "demopilot-shared";
 import { chromium, type BrowserContext, type Page } from "playwright";
 import { createCinematographer } from "./cinematographer.js";
 import { encodeVideo } from "./ffmpeg-pipeline.js";
+import { pickClient, type LLMClient } from "./llm-client.js";
 
 export interface RunRequest {
   /** Natural-language goal. Day 1: used only as a label, not consumed. */
@@ -28,6 +29,12 @@ export interface RunRequest {
   profileDir?: string;
   /** Hard cap on agent-loop iterations. Default 30. */
   maxSteps?: number;
+  /**
+   * Starting URL for the agent loop. Required in agent mode (when
+   * scriptedActions is not provided). The orchestrator navigates here
+   * before the first LLM call.
+   */
+  startUrl?: string;
   /**
    * Day 1 only: hardcoded action script. Bypasses LLM. Used to validate
    * the cinematography moat before integrating the agent loop.
@@ -50,6 +57,13 @@ export interface RunResult {
   timeline: ReadonlyArray<ActionTiming>;
   /** Files downloaded during the run, saved to downloadDir. */
   downloads: ReadonlyArray<{ filename: string; savedTo: string }>;
+  /** LLM cost summary (agent mode only; null in scripted mode). */
+  cost: {
+    inputTokens: number;
+    outputTokens: number;
+    usd: number;
+    modelId: string;
+  } | null;
 }
 
 const DEFAULT_PROFILE_DIR = join(homedir(), ".demopilot", "profile");
@@ -60,15 +74,23 @@ const VIEWPORT_BY_FORMAT = {
 } as const;
 
 export async function runDemo(request: RunRequest): Promise<RunResult> {
-  if (!request.scriptedActions || request.scriptedActions.length === 0) {
+  const isAgentMode =
+    !request.scriptedActions || request.scriptedActions.length === 0;
+  if (isAgentMode && !request.startUrl) {
     throw new DemoPilotError({
       code: "UNSUPPORTED_ACTION",
       userMessage:
-        "Day 1 requires --script <actions.json>. LLM agent loop ships Day 2.",
+        "Agent mode requires --url <starting-url>. Or pass --script <actions.json> for scripted mode.",
       retryHint: "never",
     });
   }
 
+  let llmClient: LLMClient | null = null;
+  if (isAgentMode) {
+    llmClient = pickClient(process.env);
+  }
+
+  const maxSteps = request.maxSteps ?? 30;
   const profileDir = request.profileDir ?? DEFAULT_PROFILE_DIR;
   const viewport = VIEWPORT_BY_FORMAT[request.format];
   const startedAt = Date.now();
@@ -158,9 +180,48 @@ export async function runDemo(request: RunRequest): Promise<RunResult> {
     const page: Page =
       context.pages()[0] ?? (await context.newPage());
 
-    for (const action of request.scriptedActions) {
-      await cinematographer.perform(page, action);
-      if (action.action === "done") break;
+    let totalInput = 0;
+    let totalOutput = 0;
+    let modelId = "";
+
+    if (isAgentMode) {
+      // Navigate to the starting URL first. The LLM agent loop takes over
+      // from there.
+      await cinematographer.perform(page, {
+        action: "navigate",
+        url: request.startUrl as string,
+        intent: `Open ${new URL(request.startUrl as string).hostname}`,
+      });
+
+      const history: Action[] = [];
+      for (let step = 0; step < maxSteps; step++) {
+        // Capture page state for the LLM.
+        const screenshotBuf = await page.screenshot({ type: "png", fullPage: false });
+        const screenshotBase64 = screenshotBuf.toString("base64");
+        const a11yDigest = await captureAccessibilityDigest(page);
+
+        const response = await (llmClient as LLMClient).nextAction({
+          goal: request.goal,
+          pageUrl: page.url(),
+          screenshotBase64,
+          accessibilityDigest: a11yDigest,
+          history,
+          stepIndex: step,
+          maxSteps,
+        });
+        totalInput += response.usage.inputTokens;
+        totalOutput += response.usage.outputTokens;
+        modelId = response.modelId;
+
+        await cinematographer.perform(page, response.action);
+        history.push(response.action);
+        if (response.action.action === "done") break;
+      }
+    } else {
+      for (const action of request.scriptedActions as ReadonlyArray<Action>) {
+        await cinematographer.perform(page, action);
+        if (action.action === "done") break;
+      }
     }
 
     // Closing the context flushes the video to disk.
@@ -211,11 +272,129 @@ export async function runDemo(request: RunRequest): Promise<RunResult> {
       durationSeconds: (Date.now() - startedAt) / 1000,
       timeline,
       downloads,
+      cost: isAgentMode
+        ? {
+            inputTokens: totalInput,
+            outputTokens: totalOutput,
+            usd: costUsd(modelId, totalInput, totalOutput),
+            modelId,
+          }
+        : null,
     };
   } finally {
     if (context) {
       await context.close().catch(() => {});
     }
+  }
+}
+
+/**
+ * Build a compact, LLM-friendly text summary of the page's interactive
+ * elements (buttons, links, inputs, selects). Walks the DOM via
+ * page.evaluate. Trimmed to a 200-line budget so we don't blow up input
+ * tokens. Each line: `<role> "<name>"  [optional flags]`.
+ */
+async function captureAccessibilityDigest(page: Page): Promise<string> {
+  try {
+    const lines = await page.evaluate(() => {
+      // This function body runs in the browser context, where DOM types
+      // are available. The CLI's tsconfig doesn't include the DOM lib
+      // (it's a Node project), so we type-erase via casts to keep tsc
+      // happy without polluting the Node-side types.
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      type AnyEl = any;
+      const MAX = 200;
+      const MAX_NAME = 80;
+      const out: string[] = [];
+
+      function clip(s: string): string {
+        const t = s.replace(/\s+/g, " ").trim();
+        return t.length <= MAX_NAME ? t : t.slice(0, MAX_NAME - 1) + "…";
+      }
+
+      function isVisible(el: AnyEl): boolean {
+        const r = el.getBoundingClientRect();
+        if (r.width === 0 || r.height === 0) return false;
+        const cs = getComputedStyle(el);
+        if (cs.display === "none" || cs.visibility === "hidden") return false;
+        return true;
+      }
+
+      function name(el: AnyEl): string {
+        const aria = el.getAttribute("aria-label");
+        if (aria) return aria;
+        const labelledBy = el.getAttribute("aria-labelledby");
+        if (labelledBy) {
+          const ref = document.getElementById(labelledBy);
+          if (ref?.textContent) return ref.textContent;
+        }
+        const tag = el.tagName.toLowerCase();
+        if (tag === "input" || tag === "textarea") {
+          const placeholder = el.getAttribute("placeholder");
+          if (placeholder) return placeholder;
+          const id = el.id;
+          if (id) {
+            const lbl = document.querySelector(`label[for="${id}"]`);
+            if (lbl?.textContent) return lbl.textContent;
+          }
+          const parentLabel = el.closest("label");
+          if (parentLabel?.textContent) return parentLabel.textContent;
+        }
+        return el.textContent ?? "";
+      }
+
+      function role(el: AnyEl): string {
+        const explicit = el.getAttribute("role");
+        if (explicit) return explicit;
+        const tag = el.tagName.toLowerCase();
+        if (tag === "a" && el.href) return "link";
+        if (tag === "button") return "button";
+        if (tag === "input") {
+          const t = (el.type ?? "").toLowerCase();
+          if (t === "checkbox" || t === "radio") return t;
+          if (t === "submit" || t === "button") return "button";
+          if (t === "search") return "searchbox";
+          return "textbox";
+        }
+        if (tag === "textarea") return "textbox";
+        if (tag === "select") return "combobox";
+        return tag;
+      }
+
+      const sel = "a[href], button, input, textarea, select, [role]";
+      const seen = new Set<AnyEl>();
+      const all: AnyEl[] = Array.from(document.querySelectorAll(sel));
+      for (const el of all) {
+        if (seen.has(el)) continue;
+        seen.add(el);
+        if (out.length >= MAX) break;
+        if (!isVisible(el)) continue;
+        const r = role(el);
+        if (
+          r === "presentation" ||
+          r === "none" ||
+          r === "generic" ||
+          r === "div" ||
+          r === "span"
+        ) continue;
+        const n = clip(name(el));
+        const flags: string[] = [];
+        if (el.disabled) flags.push("disabled");
+        const valueRaw = el.value;
+        const value =
+          typeof valueRaw === "string" && valueRaw.length > 0
+            ? ` value="${clip(valueRaw)}"`
+            : "";
+        const flagStr = flags.length > 0 ? ` [${flags.join(",")}]` : "";
+        out.push(`  ${r} "${n}"${value}${flagStr}`);
+      }
+      return out;
+    });
+    return lines.length > 0
+      ? lines.join("\n")
+      : "(no interactive elements found)";
+  } catch {
+    return "(accessibility snapshot failed)";
   }
 }
 

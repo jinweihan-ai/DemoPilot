@@ -1,55 +1,447 @@
-// LLM client abstraction for the agent loop.
+// LLM client for the agent loop.
 //
-// Eng review decision 1A: TS-native. We use Anthropic computer-use as default
-// and OpenAI computer-use as alternative. Both are configured to receive a
-// screenshot + the running action history and emit ONE Action per turn.
+// Day 3: Anthropic Claude Sonnet 4.6 with tool calling. Each Action type
+// becomes a tool the model can invoke. Each turn the model receives:
+//   - a screenshot of the current page
+//   - a compact accessibility-tree summary
+//   - the original goal + prior actions (history)
+// It responds with exactly one tool call. The orchestrator hands the
+// action to the cinematographer.
 //
-// The orchestrator calls nextAction() in a loop; the cinematographer animates
-// + executes each action; the orchestrator captures the post-action state
-// (screenshot + DOM digest) and feeds it back. Repeat until "done" action.
+// Eng review decisions:
+//   - 1A: TS-native, no Python subprocess, no Browser Use
+//   - 4A: track per-turn token usage for cost reporting
 //
-// The LLM never executes a click directly. It DECIDES the action; the
-// orchestrator executes. This keeps the cinematography layer between the
-// LLM and Playwright.
+// Provider abstraction lets us swap Anthropic ↔ OpenAI without orchestrator
+// changes. Day 3 ships Anthropic only; OpenAI variant lands when needed.
 
+import Anthropic from "@anthropic-ai/sdk";
 import type { Action } from "demopilot-shared";
+import { DemoPilotError, Errors } from "demopilot-shared";
+
+const DEFAULT_MODEL = "claude-sonnet-4-5";
 
 export interface LLMRequest {
-  /** Original user instruction (e.g., "Demo inviting a team member"). */
+  /** Original user instruction (e.g., "Demo the laser settings calculator"). */
   goal: string;
   /** Current page URL. */
   pageUrl: string;
   /** Screenshot (base64-encoded PNG, viewport size). */
-  screenshotPng: string;
-  /** Brief DOM accessibility digest (optional, may be empty for v0). */
-  domDigest?: string;
+  screenshotBase64: string;
+  /**
+   * Compact accessibility-tree summary of the current page. Helps the
+   * model pick selectors that don't require pure-vision OCR.
+   */
+  accessibilityDigest: string;
   /** Actions taken so far (for context). */
   history: ReadonlyArray<Action>;
+  /**
+   * Hard step counter. Surfaced to the model so it can return `done`
+   * when nearing the cap rather than having execution truncate it.
+   */
+  stepIndex: number;
+  maxSteps: number;
 }
 
 export interface LLMResponse {
   action: Action;
-  /** Tokens used in this call (for cost reporting per eng review 4A). */
   usage: { inputTokens: number; outputTokens: number };
-  /** Identifier of the model that produced this response. */
   modelId: string;
 }
 
 export interface LLMClient {
   readonly modelId: string;
-  /** Decide the next action given current state. */
   nextAction(request: LLMRequest): Promise<LLMResponse>;
 }
 
+// ── Tool definitions ──────────────────────────────────────────────────────
+//
+// One Anthropic tool per Action type. The schema mirrors the Action union in
+// shared/actions.ts. The LLM picks exactly one tool per turn.
+
+interface ToolDef {
+  name: string;
+  description: string;
+  input_schema: {
+    type: "object";
+    properties: Record<string, unknown>;
+    required: string[];
+  };
+}
+
+const SHARED_INTENT = {
+  type: "string",
+  description:
+    "Short natural-language description of what this action accomplishes (e.g., \"Pick the xTool S1 40W laser\"). Burned into the demo video as a caption.",
+} as const;
+
+const TOOLS: ToolDef[] = [
+  {
+    name: "click",
+    description:
+      "Click an element. Prefer text= selectors (Playwright text engine) over CSS when the element has unique visible text.",
+    input_schema: {
+      type: "object",
+      properties: {
+        selector: {
+          type: "string",
+          description:
+            "Playwright selector. Examples: text=Submit, [data-testid=login-button], button:has-text(\"Continue\"), :nth-match(select, 1).",
+        },
+        intent: SHARED_INTENT,
+      },
+      required: ["selector", "intent"],
+    },
+  },
+  {
+    name: "type",
+    description:
+      "Type text into a form field (input or textarea). Use for any keyboard input.",
+    input_schema: {
+      type: "object",
+      properties: {
+        selector: {
+          type: "string",
+          description: "Playwright selector for the target field.",
+        },
+        value: { type: "string", description: "Text to type." },
+        intent: SHARED_INTENT,
+      },
+      required: ["selector", "value", "intent"],
+    },
+  },
+  {
+    name: "select",
+    description:
+      "Pick a value from a <select> dropdown. Use for native select elements.",
+    input_schema: {
+      type: "object",
+      properties: {
+        selector: { type: "string", description: "Playwright selector for the select element." },
+        value: { type: "string", description: "Option value or visible text." },
+        intent: SHARED_INTENT,
+      },
+      required: ["selector", "value", "intent"],
+    },
+  },
+  {
+    name: "scroll",
+    description: "Scroll the page in a direction by some number of pixels.",
+    input_schema: {
+      type: "object",
+      properties: {
+        direction: {
+          type: "string",
+          enum: ["up", "down", "left", "right"],
+        },
+        amount: { type: "integer", description: "Pixels to scroll (typically 300-800)." },
+        intent: SHARED_INTENT,
+      },
+      required: ["direction", "amount", "intent"],
+    },
+  },
+  {
+    name: "hover",
+    description: "Hover over an element (e.g., to trigger a tooltip or dropdown).",
+    input_schema: {
+      type: "object",
+      properties: {
+        selector: { type: "string" },
+        intent: SHARED_INTENT,
+      },
+      required: ["selector", "intent"],
+    },
+  },
+  {
+    name: "navigate",
+    description:
+      "Navigate to a URL. Use only when the workflow requires going to a different page that can't be reached by clicking a link on the current page.",
+    input_schema: {
+      type: "object",
+      properties: {
+        url: { type: "string" },
+        intent: SHARED_INTENT,
+      },
+      required: ["url", "intent"],
+    },
+  },
+  {
+    name: "wait",
+    description:
+      "Wait for a number of milliseconds. Use for known loading delays. Prefer click/type — Playwright auto-waits for elements.",
+    input_schema: {
+      type: "object",
+      properties: {
+        ms: { type: "integer" },
+        intent: SHARED_INTENT,
+      },
+      required: ["ms", "intent"],
+    },
+  },
+  {
+    name: "key",
+    description: "Press a keyboard key or shortcut. Examples: Enter, Escape, Tab, Ctrl+S.",
+    input_schema: {
+      type: "object",
+      properties: {
+        key: { type: "string" },
+        selector: {
+          type: "string",
+          description: "Optional: focus this element first before pressing the key.",
+        },
+        intent: SHARED_INTENT,
+      },
+      required: ["key", "intent"],
+    },
+  },
+  {
+    name: "done",
+    description:
+      "Signal that the demo is complete. The orchestrator stops the agent loop and finalizes the video.",
+    input_schema: {
+      type: "object",
+      properties: {
+        intent: SHARED_INTENT,
+      },
+      required: ["intent"],
+    },
+  },
+];
+
+const SYSTEM_PROMPT = `You are DemoPilot's agent loop. The user gives a high-level goal. You drive a real Chrome browser by emitting ONE action per turn. Each action becomes a step in a polished demo video.
+
+Rules:
+- Output exactly ONE tool call per turn.
+- Prefer text= selectors over CSS when the element has unique visible text on the page.
+- Each action's "intent" field becomes a caption burned into the video. Write captions a viewer would read on TikTok/YouTube — short, present-tense, viewer-friendly. Examples: "Pick the xTool S1 40W laser", "Calculate recommended settings", "Save the file to Desktop".
+- Don't emit a wait unless you know the page needs a loading delay; Playwright auto-waits for elements.
+- When the user's goal is accomplished, emit "done".
+- If you've used over 80% of the step budget and the goal isn't done, finish what you can and emit "done" — better a short watchable demo than a hung run.`;
+
+class AnthropicClient implements LLMClient {
+  readonly modelId: string;
+  private readonly anthropic: Anthropic;
+
+  constructor(opts: { apiKey: string; model?: string }) {
+    this.anthropic = new Anthropic({ apiKey: opts.apiKey });
+    this.modelId = opts.model ?? DEFAULT_MODEL;
+  }
+
+  async nextAction(request: LLMRequest): Promise<LLMResponse> {
+    const userText = [
+      `Goal: ${request.goal}`,
+      `Current URL: ${request.pageUrl}`,
+      `Step ${request.stepIndex + 1} of ${request.maxSteps} (budget).`,
+      "",
+      "Accessibility tree (interactive elements only):",
+      request.accessibilityDigest,
+      "",
+      "Action history so far:",
+      request.history.length === 0
+        ? "(none)"
+        : request.history
+            .map((a, i) => `  ${i + 1}. ${describeAction(a)}`)
+            .join("\n"),
+      "",
+      "Pick exactly ONE tool call for the next action. Look at the screenshot for visual context.",
+    ].join("\n");
+
+    let response: Anthropic.Messages.Message;
+    try {
+      response = await this.anthropic.messages.create({
+        model: this.modelId,
+        max_tokens: 1024,
+        system: SYSTEM_PROMPT,
+        tools: TOOLS as unknown as Anthropic.Messages.Tool[],
+        tool_choice: { type: "any" },
+        messages: [
+          {
+            role: "user",
+            content: [
+              {
+                type: "image",
+                source: {
+                  type: "base64",
+                  media_type: "image/png",
+                  data: request.screenshotBase64,
+                },
+              },
+              { type: "text", text: userText },
+            ],
+          },
+        ],
+      });
+    } catch (err) {
+      throw mapAnthropicError(err);
+    }
+
+    const toolUse = response.content.find(
+      (block): block is Anthropic.Messages.ToolUseBlock =>
+        block.type === "tool_use",
+    );
+    if (!toolUse) {
+      throw new DemoPilotError({
+        code: "LLM_MALFORMED_RESPONSE",
+        userMessage:
+          "The model responded without picking an action. Retry once or check the goal phrasing.",
+        retryHint: "auto",
+        context: { rawResponse: response.content },
+      });
+    }
+
+    const action = toolUseToAction(toolUse);
+    return {
+      action,
+      usage: {
+        inputTokens: response.usage.input_tokens,
+        outputTokens: response.usage.output_tokens,
+      },
+      modelId: this.modelId,
+    };
+  }
+}
+
+function toolUseToAction(toolUse: Anthropic.Messages.ToolUseBlock): Action {
+  const input = toolUse.input as Record<string, unknown>;
+  const intent = (input["intent"] as string | undefined) ?? "";
+  switch (toolUse.name) {
+    case "click":
+      return {
+        action: "click",
+        selector: required(input, "selector"),
+        intent,
+      };
+    case "type":
+      return {
+        action: "type",
+        selector: required(input, "selector"),
+        value: required(input, "value"),
+        intent,
+      };
+    case "select":
+      return {
+        action: "select",
+        selector: required(input, "selector"),
+        value: required(input, "value"),
+        intent,
+      };
+    case "scroll":
+      return {
+        action: "scroll",
+        direction: required(input, "direction") as
+          | "up"
+          | "down"
+          | "left"
+          | "right",
+        amount: input["amount"] as number,
+        intent,
+      };
+    case "hover":
+      return { action: "hover", selector: required(input, "selector"), intent };
+    case "navigate":
+      return { action: "navigate", url: required(input, "url"), intent };
+    case "wait":
+      return { action: "wait", ms: input["ms"] as number, intent };
+    case "key": {
+      const sel = input["selector"];
+      return {
+        action: "key",
+        key: required(input, "key"),
+        ...(typeof sel === "string" && { selector: sel }),
+        intent,
+      };
+    }
+    case "done":
+      return { action: "done", intent };
+    default:
+      throw new DemoPilotError({
+        code: "UNSUPPORTED_ACTION",
+        userMessage: `Model emitted an unknown tool: ${toolUse.name}`,
+        retryHint: "never",
+      });
+  }
+}
+
+function required(input: Record<string, unknown>, key: string): string {
+  const v = input[key];
+  if (typeof v !== "string" || v.length === 0) {
+    throw new DemoPilotError({
+      code: "LLM_MALFORMED_RESPONSE",
+      userMessage: `Model emitted an action missing required field "${key}".`,
+      retryHint: "auto",
+      context: { input },
+    });
+  }
+  return v;
+}
+
+function describeAction(a: Action): string {
+  switch (a.action) {
+    case "click":
+      return `click ${a.selector}`;
+    case "type":
+      return `type "${a.value}" into ${a.selector}`;
+    case "select":
+      return `select "${a.value}" in ${a.selector}`;
+    case "scroll":
+      return `scroll ${a.direction} ${a.amount}px`;
+    case "hover":
+      return `hover ${a.selector}`;
+    case "navigate":
+      return `navigate ${a.url}`;
+    case "wait":
+      return `wait ${a.ms}ms`;
+    case "key":
+      return `press ${a.key}`;
+    case "done":
+      return "done";
+  }
+}
+
+function mapAnthropicError(err: unknown): DemoPilotError {
+  if (err instanceof Anthropic.APIError) {
+    if (err.status === 429) {
+      // Anthropic rate limit. retry-after is on the response headers.
+      const ra = (err.headers?.["retry-after"] as string | undefined) ?? "";
+      const retryAfterSeconds = ra ? Number(ra) : undefined;
+      return Errors.llmRateLimit(retryAfterSeconds);
+    }
+    if (err.status === 401 || err.status === 403) {
+      return new DemoPilotError({
+        code: "LLM_AUTH",
+        userMessage:
+          "Anthropic API auth failed. Check ANTHROPIC_API_KEY in your environment.",
+        retryHint: "manual",
+        cause: err,
+      });
+    }
+    if ((err.status ?? 0) >= 500 || err.status === 0) {
+      return Errors.llmUnavailable("Anthropic", err);
+    }
+  }
+  // Network errors, etc.
+  return Errors.llmUnavailable("Anthropic", err);
+}
+
 /**
- * Pick a client based on environment variables. Anthropic preferred if
- * ANTHROPIC_API_KEY is set; falls back to OpenAI if OPENAI_API_KEY is set.
- * Throws DemoPilotError NO_LLM_AVAILABLE if neither is configured.
+ * Pick a client based on environment variables. Day 3: Anthropic only.
+ * OpenAI computer-use variant lands later.
  *
- * TODO Day 1: implement AnthropicClient and OpenAIClient.
+ * Throws DemoPilotError NO_LLM_AVAILABLE if no provider key is set.
  */
 export function pickClient(env: NodeJS.ProcessEnv): LLMClient {
-  // TODO Day 1: implement
-  throw new Error("pickClient not yet implemented");
-  void env;
+  const anthropicKey = env["ANTHROPIC_API_KEY"];
+  if (anthropicKey) {
+    return new AnthropicClient({
+      apiKey: anthropicKey,
+      ...(env["DEMOPILOT_MODEL"] && { model: env["DEMOPILOT_MODEL"] }),
+    });
+  }
+
+  throw new DemoPilotError({
+    code: "NO_LLM_AVAILABLE",
+    userMessage:
+      "No LLM provider configured. Set ANTHROPIC_API_KEY in your environment to use natural-language mode.",
+    retryHint: "manual",
+  });
 }
