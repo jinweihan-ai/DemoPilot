@@ -380,23 +380,26 @@ If you've failed twice in a row on similar selectors, change your STRATEGY, not 
 
 If the user provided the demo target's source code, you'll see two extra tools: \`search_code\` and \`read_file\`. These DO NOT end the turn — you can call them, see the result, then call them again, and finally emit a real action.
 
-Use them WHEN:
-  - A previous selector failed and you're about to retry. \`search_code('text-of-the-button')\` will show you the real component, including its data-testid / aria-label / exact text.
-  - You're about to commit to a selector for a critical step (file upload, form submit) and want to verify the real attribute. Better to spend one search than to retry-loop.
-  - The page is multi-state (e.g., a panel only renders after upload completes) and you need to know the post-state structure. Search the source for the conditional render.
+## HARD RULES (read carefully)
 
-DON'T use them WHEN:
-  - The digest already shows the element clearly. Don't burn tokens on confirming the obvious.
-  - You're on a static landing page with simple links. The digest is enough.
+1. **MAXIMUM 2 code-tool calls per agent turn.** After 2 lookups you MUST emit an action. The runtime enforces this — on the 3rd attempt code tools disappear and you're forced to pick an action anyway.
+2. **NEVER search for something you already saw in the digest or in a previous search result.** If \`search_code('Add Tag')\` returned 5 matches in the previous lookup, do NOT call it again. Re-read the previous result; the data is still there.
+3. **NEVER search for something the screenshot already shows.** If you can see a "+ Add" button on screen, click it — don't go look up its source.
+4. **The action you JUST PERFORMED probably worked.** If your previous action succeeded (no FAILED in history), the page state has progressed. The next action is usually obvious from the new screenshot — just do it. Don't search "to confirm".
 
-Searches use ripgrep regex. Useful patterns:
-  - search_code('data-testid="upload') — find upload-related testids
-  - search_code('Personalize', filetype: 'tsx') — find React components mentioning the word
-  - search_code('input.*placeholder') — list inputs with placeholders
+## Use them WHEN
+  - A previous selector FAILED and you're retrying. One \`search_code\` for the failing text usually surfaces the right selector.
+  - You're about to do a CRITICAL action (file upload, form submit) on a selector you're not sure of. ONE search to verify.
 
-After a search, follow up with read_file(path) to see the full component if matches need more context.
+## Don't use them WHEN
+  - The digest already shows the element clearly.
+  - The screenshot shows the button you need to click.
+  - You're repeating an action you've done successfully before (e.g. clicking "+ Add Tag" a second time to add another row — the button is still there, click it).
+  - Static landing pages, navigation links, simple form fields.
 
-The PRODUCT of these tools is a better selector for your NEXT action tool. Don't search forever — typically 1-2 lookups per failure, then commit to an action.`;
+Useful patterns: \`search_code('data-testid="upload')\`, \`search_code('Personalize', filetype: 'tsx')\`, \`read_file('components/Foo.tsx', lineStart: 50, lineCount: 80)\`.
+
+The PRODUCT of these tools is a better selector for your NEXT action. They are a means, not an end. If you're on lookup #2 and still uncertain, COMMIT to your best guess — the agent retry loop will tell you if you're wrong.`;
 
 class AnthropicClient implements LLMClient {
   readonly modelId: string;
@@ -463,16 +466,32 @@ class AnthropicClient implements LLMClient {
 
     let totalInput = 0;
     let totalOutput = 0;
-    const MAX_TOOL_ITERATIONS = 8;
+    // Allow at most this many code-tool calls per agent turn before
+    // forcing the model to commit. Empirically, more than 2 lookups
+    // is rarely productive — the model starts re-searching the same
+    // patterns. 3 leaves a small buffer.
+    const MAX_CODE_LOOKUPS_PER_TURN = 3;
+    // Hard upper bound on the inner conversation length. The +1 lets
+    // the final iteration force a commit (with code tools dropped) if
+    // we hit MAX_CODE_LOOKUPS_PER_TURN.
+    const MAX_TOOL_ITERATIONS = MAX_CODE_LOOKUPS_PER_TURN + 1;
 
     for (let iter = 0; iter < MAX_TOOL_ITERATIONS; iter++) {
+      // Final iteration: drop the code tools entirely so the model
+      // MUST pick an action. tool_choice="any" forces a selection
+      // from the remaining tools, which now contain only actions.
+      // This converts what was previously a "iteration cap → throw"
+      // failure mode into a "commit something" mode.
+      const codeBudgetExhausted = iter >= MAX_CODE_LOOKUPS_PER_TURN;
+      const toolsThisCall = codeBudgetExhausted ? TOOLS : tools;
+
       let response: Anthropic.Messages.Message;
       try {
         response = await this.anthropic.messages.create({
           model: this.modelId,
           max_tokens: 1024,
           system: SYSTEM_PROMPT,
-          tools: tools as unknown as Anthropic.Messages.Tool[],
+          tools: toolsThisCall as unknown as Anthropic.Messages.Tool[],
           tool_choice: { type: "any" },
           messages,
         });
@@ -508,15 +527,29 @@ class AnthropicClient implements LLMClient {
         };
       }
 
-      // All tools were code tools — execute them, append results, loop.
+      // No action this round — all tools were code tools. Execute
+      // them, append results, loop. If this iteration exhausts the
+      // budget, append a nudge to the LAST result so the model sees
+      // it just before its next turn (where code tools won't exist).
       messages.push({ role: "assistant", content: response.content });
+      const willExhaustBudget = iter + 1 >= MAX_CODE_LOOKUPS_PER_TURN;
       const toolResults: Anthropic.Messages.ToolResultBlockParam[] = [];
-      for (const tool of toolUses) {
-        const result = await executeCodeTool(
+      for (let i = 0; i < toolUses.length; i++) {
+        const tool = toolUses[i]!;
+        let result = await executeCodeTool(
           tool.name,
           tool.input as Record<string, unknown>,
           request.sourceRoot,
         );
+        const isLast = i === toolUses.length - 1;
+        if (isLast && willExhaustBudget) {
+          result +=
+            `\n\n(System: code-lookup budget exhausted — ` +
+            `${MAX_CODE_LOOKUPS_PER_TURN} searches used this turn. ` +
+            `Your NEXT response must be an action tool — code tools ` +
+            `have been removed. Pick the best action with what you ` +
+            `know now, or emit \`done\` if genuinely stuck.)`;
+        }
         toolResults.push({
           type: "tool_result",
           tool_use_id: tool.id,
@@ -526,11 +559,15 @@ class AnthropicClient implements LLMClient {
       messages.push({ role: "user", content: toolResults });
     }
 
+    // This should be unreachable: the final iteration drops code tools,
+    // and tool_choice="any" forces the model to pick something from
+    // TOOLS (all of which are actions). If we somehow get here, the
+    // model returned no tool_use at all — surface that clearly.
     throw new DemoPilotError({
       code: "LLM_MALFORMED_RESPONSE",
       userMessage:
-        `Model did not commit to an action after ${MAX_TOOL_ITERATIONS} ` +
-        "code-tool iterations. It may be looping on searches without deciding.",
+        "Model didn't commit to an action even after code tools were " +
+        "removed. Retry once or check the goal phrasing.",
       retryHint: "manual",
     });
   }
