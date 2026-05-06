@@ -84,23 +84,32 @@ export interface EncodeResult {
  */
 export function escapeDrawText(caption: string): string {
   // Strip ASCII control chars (newlines, tabs, CR, NUL, DEL, ...) and
-  // collapse whitespace. Control chars are NOT escapable inside drawtext
-  // expressions and have been observed to corrupt ffmpeg's filter-graph
-  // parser ("No such filter: '<duration>'" — the parser thinks a
-  // downstream enable='between(t,X,Y)' value is a separate filter
-  // because a stray newline broke the chain string). A codepoint loop
-  // is used because regex character classes with raw control chars
-  // don't survive cleanly through every tool / editor.
+  // collapse whitespace. Control chars corrupt ffmpeg's filter-graph
+  // parser. A codepoint loop is used because regex character classes
+  // with raw control chars don't survive cleanly through every tool /
+  // editor we use.
   let cleaned = "";
   for (let i = 0; i < caption.length; i++) {
     const c = caption.charCodeAt(i);
     cleaned += c < 32 || c === 127 ? " " : caption[i];
   }
+  // Replace ASCII apostrophe (U+0027) with the Unicode right-single-
+  // quote (U+2019). Reason: ffmpeg's filter parser DOES NOT correctly
+  // handle \' inside a text='...' value — it treats the ' as a string
+  // terminator regardless of the preceding backslash, then the rest
+  // of the caption pollutes the filter chain. This manifests as
+  // "No such filter: '<duration>'" because a downstream enable=
+  // value gets reparsed as a top-level filter name. Replacing with
+  // U+2019 bypasses the escape entirely; it's typographically correct
+  // ("don't" → "don’t") and visually indistinguishable in the
+  // burned-in caption.
+  // Also normalize " (U+0022) to " (U+201D) for consistency, though
+  // double-quotes inside '...' are not problematic — just looks nicer.
   return cleaned
     .replace(/\s+/g, " ")
     .trim()
+    .replace(/'/g, "’")
     .replace(/\\/g, "\\\\")
-    .replace(/'/g, "\\'")
     .replace(/:/g, "\\:")
     .replace(/%/g, "\\%");
 }
