@@ -696,9 +696,22 @@ function trimSession(session: LLMSession): void {
   }
   if (turnStarts.length <= KEEP_TURNS) return;
   const cutoff = turnStarts[turnStarts.length - KEEP_TURNS]!;
-  if (cutoff > 0) {
-    session.messages = messages.slice(cutoff);
+  if (cutoff === 0) return;
+
+  const trimmed = messages.slice(cutoff);
+  // The new first message is a turn-starting user message. Its content
+  // may begin with a tool_result paired to the dropped previous turn's
+  // action tool_use — orphaned by the trim. Strip those so we don't
+  // hit "tool_result without matching tool_use" on the next API call.
+  // The image + text in the message survive untouched.
+  const first = trimmed[0]!;
+  if (first.role === "user" && Array.isArray(first.content)) {
+    const cleaned = first.content.filter(
+      (b) => (b as { type: string }).type !== "tool_result",
+    );
+    trimmed[0] = { ...first, content: cleaned };
   }
+  session.messages = trimmed;
 }
 
 /** True if this tool name is a code-introspection tool (not an action). */
