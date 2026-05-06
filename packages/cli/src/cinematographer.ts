@@ -481,6 +481,56 @@ function buildCursorInjectorScript(config: Required<CinematographerConfig>): str
           0%   { opacity: 1; transform: translate(-50%, -50%) scale(0.4); }
           100% { opacity: 0; transform: translate(-50%, -50%) scale(2.0); }
         }
+
+        /* Scroll hint: pill that sits next to the cursor while a scroll
+           is in progress. Tells the viewer "the user is scrolling here"
+           since the cursor itself doesn't move. The arrow inside pulses
+           in the scroll direction so it's visually unmistakable. */
+        .scroll-hint {
+          position: fixed;
+          left: 0;
+          top: 0;
+          background: rgba(0, 0, 0, 0.78);
+          color: #fff;
+          border-radius: 18px;
+          padding: 7px 13px 7px 11px;
+          display: flex;
+          align-items: center;
+          gap: 8px;
+          font: 600 13px -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
+          line-height: 1;
+          pointer-events: none;
+          opacity: 0;
+          transition: opacity 180ms ease;
+          will-change: transform, opacity;
+          box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+        }
+        .scroll-hint.show { opacity: 1; }
+        .scroll-hint .scroll-arrow {
+          font-size: 16px;
+          line-height: 1;
+          display: inline-block;
+          animation: __demopilot_scroll_pulse_down 0.7s ease-in-out infinite;
+        }
+        .scroll-hint.up    .scroll-arrow { animation-name: __demopilot_scroll_pulse_up; }
+        .scroll-hint.left  .scroll-arrow { animation-name: __demopilot_scroll_pulse_left; }
+        .scroll-hint.right .scroll-arrow { animation-name: __demopilot_scroll_pulse_right; }
+        @keyframes __demopilot_scroll_pulse_down {
+          0%, 100% { transform: translateY(0);   opacity: 0.7; }
+          50%      { transform: translateY(4px); opacity: 1;   }
+        }
+        @keyframes __demopilot_scroll_pulse_up {
+          0%, 100% { transform: translateY(0);    opacity: 0.7; }
+          50%      { transform: translateY(-4px); opacity: 1;   }
+        }
+        @keyframes __demopilot_scroll_pulse_left {
+          0%, 100% { transform: translateX(0);    opacity: 0.7; }
+          50%      { transform: translateX(-4px); opacity: 1;   }
+        }
+        @keyframes __demopilot_scroll_pulse_right {
+          0%, 100% { transform: translateX(0);   opacity: 0.7; }
+          50%      { transform: translateX(4px); opacity: 1;   }
+        }
       </style>
 
       <div class="chrome-bar">
@@ -620,9 +670,17 @@ function buildCursorInjectorScript(config: Required<CinematographerConfig>): str
           const cx = startX + dx * e + nx * arc;
           const cy = startY + dy * e + ny * arc;
           cursor.style.transform = \`translate3d(\${cx}px, \${cy}px, 0)\`;
+          // Track position EVERY frame, not just at p=1. Anyone who
+          // reads currentX/currentY mid-animation (e.g. showScrollHint
+          // racing the 700ms waitForTimeout in headless) gets the
+          // actual visual position instead of the stale start value.
+          currentX = cx;
+          currentY = cy;
           if (p < 1) {
             activeAnimation = requestAnimationFrame(step);
           } else {
+            // Snap to exact target so floating-point error doesn't
+            // leave us a fraction-of-a-pixel off, then persist.
             currentX = target.x;
             currentY = target.y;
             persistPosition();
@@ -641,6 +699,48 @@ function buildCursorInjectorScript(config: Required<CinematographerConfig>): str
       },
       position() {
         return { x: currentX, y: currentY };
+      },
+      // Show a small "Scroll ↓" pill next to the cursor while a scroll
+      // is in progress. Direction is "up" | "down" | "left" | "right".
+      // The arrow inside pulses in that direction so the viewer
+      // unmistakably reads it as "scrolling".
+      showScrollHint(direction) {
+        let hint = root.querySelector(".scroll-hint");
+        if (!hint) {
+          hint = document.createElement("div");
+          hint.className = "scroll-hint";
+          const arr = document.createElement("span");
+          arr.className = "scroll-arrow";
+          const lbl = document.createElement("span");
+          lbl.className = "scroll-label";
+          lbl.textContent = "Scroll";
+          hint.appendChild(arr);
+          hint.appendChild(lbl);
+          root.appendChild(hint);
+        }
+        const dir = direction || "down";
+        const arr = hint.querySelector(".scroll-arrow");
+        if (arr) {
+          arr.textContent =
+            dir === "up"    ? "↑" :
+            dir === "left"  ? "←" :
+            dir === "right" ? "→" :
+                              "↓";
+        }
+        hint.classList.remove("up", "down", "left", "right");
+        hint.classList.add(dir);
+        // Position the pill just below-right of the cursor tip. Cursor
+        // is 16x22 anchored at top-left, so tip is at (currentX, currentY).
+        // Pill goes 22px right, 8px down from the tip.
+        hint.style.transform = "translate3d(" + (currentX + 22) + "px, " + (currentY + 8) + "px, 0)";
+        // Force-reflow so the transition fires from opacity:0.
+        // eslint-disable-next-line no-unused-expressions
+        hint.offsetHeight;
+        hint.classList.add("show");
+      },
+      hideScrollHint() {
+        const hint = root.querySelector(".scroll-hint");
+        if (hint) hint.classList.remove("show");
       },
       showDownload(filename) {
         if (downloadFilename) downloadFilename.textContent = filename;
@@ -1149,26 +1249,95 @@ class CinematographerImpl implements Cinematographer {
     direction: "up" | "down" | "left" | "right",
     amount: number,
   ): Promise<void> {
-    // Cursor stays put for scroll; the page moves. Animate the scroll
-    // smoothly via window.scrollBy with behavior:smooth.
-    const delta = { x: 0, y: 0 };
-    if (direction === "down") delta.y = amount;
-    else if (direction === "up") delta.y = -amount;
-    else if (direction === "right") delta.x = amount;
-    else delta.x = -amount;
+    // Three things make a scroll legible in a recorded demo:
+    //   1. Cursor PARKS in a natural scrolling-hand position before the
+    //      scroll. If it's still hovering over the last button it
+    //      clicked, viewers don't read it as "now scrolling".
+    //   2. A "Scroll ↓" pill near the cursor — explicitly tells the
+    //      viewer what's happening (the cursor itself doesn't move
+    //      during scroll, so without this it just looks like the page
+    //      moves on its own).
+    //   3. The scroll itself is animated frame-by-frame in JS so it's
+    //      visibly smooth even when the page disables CSS smooth-scroll
+    //      or behavior:smooth is overridden by some libraries.
+
+    // 1. Animate cursor to a comfortable "scroll-wheel hand" spot.
+    //    Mid-right of viewport — that's where a real user's hand would
+    //    rest on a trackpad / scroll wheel. Read viewport from the page.
+    const viewport = await page.evaluate(() => {
+      const w = globalThis as unknown as { innerWidth: number; innerHeight: number };
+      return { width: w.innerWidth, height: w.innerHeight };
+    });
+    const targetX = Math.round(viewport.width * 0.55);
+    const targetY = Math.round(viewport.height * 0.5);
+    await this.animateCursorTo(page, targetX, targetY);
+
+    // 2. Show the scroll hint pill.
+    await page.evaluate((dir) => {
+      const w = globalThis as unknown as {
+        __demopilotCursor: { showScrollHint(direction: string): void };
+      };
+      w.__demopilotCursor.showScrollHint(dir);
+    }, direction);
+
+    // Brief pause so the hint registers visually before the page moves.
+    await page.waitForTimeout(220);
+
+    // 3. Frame-paced scroll. ~24 steps over ~600ms feels like a real
+    //    trackpad scroll — too few steps look choppy, too many look
+    //    like the page is dragging. Cap at 32 for very large amounts.
+    const dx = direction === "right" ? amount : direction === "left" ? -amount : 0;
+    const dy = direction === "down"  ? amount : direction === "up"   ? -amount : 0;
+    const steps = Math.min(32, Math.max(12, Math.round(amount / 12)));
+    const stepDurationMs = 25;
 
     await page.evaluate(
-      ({ x, y }) => {
+      async ({ dx, dy, steps, stepMs }) => {
         const w = globalThis as unknown as {
-          scrollBy(opts: { left: number; top: number; behavior: "smooth" | "auto" }): void;
+          scrollBy(x: number, y: number): void;
         };
-        w.scrollBy({ left: x, top: y, behavior: "smooth" });
+        const stepX = dx / steps;
+        const stepY = dy / steps;
+        for (let i = 0; i < steps; i++) {
+          w.scrollBy(stepX, stepY);
+          // eslint-disable-next-line no-await-in-loop
+          await new Promise((r) => setTimeout(r, stepMs));
+        }
       },
-      delta,
+      { dx, dy, steps, stepMs: stepDurationMs },
     );
-    // Smooth scroll takes ~500ms; wait for it to settle.
-    await page.waitForTimeout(700);
+
+    // 4. Hide the hint, brief settle for content/layout to relax.
+    await page.evaluate(() => {
+      const w = globalThis as unknown as {
+        __demopilotCursor: { hideScrollHint(): void };
+      };
+      w.__demopilotCursor.hideScrollHint();
+    });
     await page.waitForTimeout(this.config.postActionMs);
+  }
+
+  /**
+   * Bare cursor animation helper. Used by performScroll where there's
+   * no selector to animate to — just a coordinate. Mirrors the wait-
+   * for-animation behavior of locateAndAnimateTo without the selector
+   * resolution / scrollIntoView dance.
+   */
+  private async animateCursorTo(
+    page: Page,
+    x: number,
+    y: number,
+  ): Promise<void> {
+    await page.evaluate(
+      ({ x, y, ms }) => {
+        const w = globalThis as unknown as {
+          __demopilotCursor: { animateTo(x: number, y: number, ms: number): void };
+        };
+        w.__demopilotCursor.animateTo(x, y, ms);
+      },
+      { x, y, ms: this.config.cursorAnimationMs },
+    );
+    await page.waitForTimeout(this.config.cursorAnimationMs);
   }
 
   /**
