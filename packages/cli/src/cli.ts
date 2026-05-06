@@ -50,6 +50,10 @@ program
     "--trim <ms>",
     "ms to cut from the recording start (default: auto-detect dead air)",
   )
+  .option(
+    "--viewport <WxH>",
+    "explicit recording viewport (e.g. 900x720). Default: 1280x720, with auto-probe shrinking for --format tiktok when the page has side whitespace",
+  )
   .action(
     async (
       goal: string,
@@ -63,9 +67,11 @@ program
         maxSteps: string;
         music?: string;
         trim?: string;
+        viewport?: string;
       },
     ) => {
       try {
+        const viewportOverride = parseViewport(opts.viewport);
         if (opts.script) {
           const actions = await loadActionScript(opts.script);
           console.log(
@@ -80,6 +86,7 @@ program
             ...(opts.downloadDir !== undefined && { downloadDir: opts.downloadDir }),
             ...(opts.music !== undefined && { musicPath: opts.music }),
             ...(opts.trim !== undefined && { trimStartMs: Number(opts.trim) }),
+            ...(viewportOverride && { viewportOverride }),
           });
           reportResult(result);
           return;
@@ -103,6 +110,7 @@ program
           startUrl: opts.url,
           maxSteps: Number(opts.maxSteps),
           ...(opts.downloadDir !== undefined && { downloadDir: opts.downloadDir }),
+          ...(viewportOverride && { viewportOverride }),
         });
         reportResult(result);
       } catch (err) {
@@ -137,6 +145,33 @@ program
     console.log("[demopilot] install not yet implemented (v1)");
     process.exit(0);
   });
+
+/**
+ * Parse a `WxH` string (e.g. "900x720") into { width, height }. Returns
+ * undefined if the input is missing or malformed; the orchestrator then
+ * falls back to format default + auto-probe.
+ */
+function parseViewport(
+  raw: string | undefined,
+): { width: number; height: number } | undefined {
+  if (!raw) return undefined;
+  const m = raw.match(/^(\d+)\s*[xX×]\s*(\d+)$/);
+  if (!m) {
+    console.error(
+      `[demopilot] --viewport must look like "WxH" (e.g. 900x720). Got: ${raw}`,
+    );
+    process.exit(2);
+  }
+  const width = Number(m[1]);
+  const height = Number(m[2]);
+  if (width < 320 || height < 240 || width > 3840 || height > 2160) {
+    console.error(
+      `[demopilot] --viewport ${width}x${height} is outside the sane range (320..3840 × 240..2160).`,
+    );
+    process.exit(2);
+  }
+  return { width, height };
+}
 
 function reportResult(result: RunResult): void {
   // The orchestrator streams per-action lines live. This is just the

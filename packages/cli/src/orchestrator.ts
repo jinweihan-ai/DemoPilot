@@ -64,6 +64,13 @@ export interface RunRequest {
    * shorter than video, faded in over 1.5s, mixed at low volume.
    */
   musicPath?: string;
+  /**
+   * Explicit recording viewport. Overrides the format default AND
+   * disables the auto-probe content-width detection. Use when you
+   * know the right size for the page (e.g. `{ width: 900, height: 720 }`
+   * for a site whose desktop layout is ~860px wide).
+   */
+  viewportOverride?: { width: number; height: number };
 }
 
 export interface RunResult {
@@ -86,15 +93,157 @@ export interface RunResult {
 
 const DEFAULT_PROFILE_DIR = join(homedir(), ".demopilot", "profile");
 
-// Recording viewport per format. We always record at desktop size so the
-// demo shows the page's actual desktop layout (complete content, real UX
-// — not the responsive-mobile squish). The tiktok 9:16 framing happens
-// in post via ffmpeg letterbox, NOT by forcing the browser into a tiny
-// portrait viewport that breaks the page's layout.
+// Default recording viewport per format. We always start from a desktop
+// size so the demo shows the page's actual desktop layout (complete
+// content, real UX — not the responsive-mobile squish).
+//
+// For tiktok we then PROBE the page below: many SaaS marketing pages have
+// 200-400px of side whitespace at 1280px width; shrinking the viewport
+// to the actual content extent makes the page fill more of the 9:16
+// canvas after letterbox. For youtube we keep the full 1280×720 because
+// shrinking only adds side bars to a 16:9 canvas — worse than the
+// page's natural margins.
 const VIEWPORT_BY_FORMAT = {
   youtube: { width: 1280, height: 720 },
   tiktok: { width: 1280, height: 720 },
 } as const;
+
+/**
+ * Probe the page to find its actual content extent in the initial
+ * viewport, then return a target viewport that crops out unused
+ * side whitespace. Run in a throwaway headless browser BEFORE the
+ * recording context launches (recordVideo.size is fixed at context
+ * creation, so we have to commit to a viewport up front).
+ *
+ * Buffer of 60px each side of detected content so the page has
+ * breathing room — and so a hover/dropdown that pops slightly outside
+ * the detected box doesn't get clipped. Min 800 to keep desktop
+ * layout (most sites use 768px as the mobile breakpoint). Max =
+ * baseline (never widen past format default).
+ */
+async function probeContentWidth(
+  url: string,
+  baseline: { width: number; height: number },
+  log: LogFn,
+): Promise<{ width: number; height: number }> {
+  const probeStart = Date.now();
+  log(`probing ${new URL(url).hostname} content width…`);
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage({ viewport: baseline });
+    await page.goto(url, {
+      waitUntil: "domcontentloaded",
+      timeout: 15000,
+    });
+    // Let async layout (web fonts, hydration, hero images) settle. 800ms
+    // is enough for typical SaaS landing pages without dragging the
+    // pre-record budget.
+    await page.waitForTimeout(800);
+
+    const contentWidth: number = await page.evaluate((vh) => {
+      // We want the bounds of *actual visible content*, not the layout
+      // containers wrapping it. The page's <body> and section wrappers
+      // typically span the full viewport with empty side margins —
+      // measuring those would tell us the page is "full width" even
+      // when the real content is a 640px centered card.
+      //
+      // So we measure two things:
+      //   1. Text nodes: actual rendered text rectangle via Range
+      //      (not the parent block's full-width box).
+      //   2. Atomic visual elements: img/svg/button/input/select/etc.
+      //
+      // Then return the union extent.
+      let minLeft = Infinity;
+      let maxRight = -Infinity;
+      const consider = (r: DOMRect): void => {
+        if (r.width < 4 || r.height < 4) return;
+        if (r.top > vh || r.bottom < 0) return;
+        if (r.left < 0 || r.right > 1e6) return; // skip pathological boxes
+        if (r.left < minLeft) minLeft = r.left;
+        if (r.right > maxRight) maxRight = r.right;
+      };
+
+      // 1. Text nodes — use Range to get the actual line-box rect, not
+      //    the parent block's full-width rect.
+      const tw = document.createTreeWalker(
+        document.body,
+        NodeFilter.SHOW_TEXT,
+        {
+          acceptNode: (n) =>
+            n.nodeValue && n.nodeValue.trim().length > 0
+              ? NodeFilter.FILTER_ACCEPT
+              : NodeFilter.FILTER_REJECT,
+        },
+      );
+      const range = document.createRange();
+      let node: Node | null;
+      while ((node = tw.nextNode())) {
+        const parent = node.parentElement;
+        if (!parent) continue;
+        const cs = getComputedStyle(parent);
+        if (cs.visibility === "hidden" || cs.display === "none") continue;
+        if (parseFloat(cs.opacity) === 0) continue;
+        try {
+          range.selectNode(node);
+          const rects = range.getClientRects();
+          for (let i = 0; i < rects.length; i++) {
+            consider(rects[i] as DOMRect);
+          }
+        } catch {
+          /* selectNode can throw on detached nodes; ignore */
+        }
+      }
+
+      // 2. Atomic visual / interactive elements.
+      const visualSelector =
+        "img, svg, video, canvas, button, input, select, textarea, " +
+        "a:not(:empty), [role='button'], [role='link'], [role='img']";
+      const visualEls = Array.from(
+        document.querySelectorAll<HTMLElement>(visualSelector),
+      );
+      for (const el of visualEls) {
+        const cs = getComputedStyle(el);
+        if (cs.visibility === "hidden" || cs.display === "none") continue;
+        if (parseFloat(cs.opacity) === 0) continue;
+        consider(el.getBoundingClientRect() as DOMRect);
+      }
+
+      if (!Number.isFinite(minLeft) || !Number.isFinite(maxRight)) {
+        return document.documentElement.clientWidth;
+      }
+      return Math.ceil(maxRight - minLeft);
+    }, baseline.height);
+
+    const target = Math.min(
+      baseline.width,
+      Math.max(800, contentWidth + 120), // +60px each side
+    );
+    const elapsed = ((Date.now() - probeStart) / 1000).toFixed(1);
+    if (target < baseline.width) {
+      log(
+        `content ~${contentWidth}px → viewport ${target}×${baseline.height} (saved ${baseline.width - target}px of whitespace, probe ${elapsed}s)`,
+      );
+    } else {
+      log(
+        `content ~${contentWidth}px fills ${baseline.width}px — keeping default viewport (probe ${elapsed}s)`,
+      );
+    }
+    return { width: target, height: baseline.height };
+  } finally {
+    await browser.close();
+  }
+}
+
+/** First navigate URL in the action list, if any — used as the probe target. */
+function firstNavigateUrl(
+  actions: ReadonlyArray<Action> | undefined,
+): string | undefined {
+  if (!actions) return undefined;
+  for (const a of actions) {
+    if (a.action === "navigate") return a.url;
+  }
+  return undefined;
+}
 
 /**
  * Live progress logger. Writes to stderr (so it doesn't pollute stdout
@@ -157,9 +306,30 @@ export async function runDemo(request: RunRequest): Promise<RunResult> {
 
   const maxSteps = request.maxSteps ?? 30;
   const profileDir = request.profileDir ?? DEFAULT_PROFILE_DIR;
-  const viewport = VIEWPORT_BY_FORMAT[request.format];
   const startedAt = Date.now();
   const log = makeLogger(startedAt, !request.quiet);
+
+  // Pick a recording viewport. Order of precedence:
+  //   1. Explicit --viewport override (skip probe)
+  //   2. tiktok format with a known startUrl → auto-probe to remove
+  //      side whitespace (gets us a bigger video inside the 9:16 canvas)
+  //   3. Default for the format
+  let viewport: { width: number; height: number } =
+    VIEWPORT_BY_FORMAT[request.format];
+  const probeUrl =
+    request.startUrl ?? firstNavigateUrl(request.scriptedActions);
+  if (request.viewportOverride) {
+    viewport = request.viewportOverride;
+    log(`viewport ${viewport.width}×${viewport.height} (--viewport override)`);
+  } else if (request.format === "tiktok" && probeUrl) {
+    try {
+      viewport = await probeContentWidth(probeUrl, viewport, log);
+    } catch (err) {
+      log(
+        `probe failed (using default ${viewport.width}×${viewport.height}): ${(err as Error).message}`,
+      );
+    }
+  }
 
   await mkdir(profileDir, { recursive: true });
   await mkdir(dirname(resolve(request.outputPath)), { recursive: true });
