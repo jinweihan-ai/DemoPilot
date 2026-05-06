@@ -21,7 +21,17 @@ export type OutputFormat = "youtube" | "tiktok";
 
 const FORMAT_BITRATES: Record<OutputFormat, string> = {
   youtube: "8M",
-  tiktok: "5M",
+  tiktok: "8M",
+};
+
+/**
+ * Output canvas per format. Recording is always 1280x720 (so SaaS pages
+ * render correctly); the post-process letterboxes/scales into the final
+ * canvas. TikTok = 1080x1920 vertical, YouTube = native 1280x720.
+ */
+const FORMAT_CANVAS: Record<OutputFormat, { w: number; h: number }> = {
+  youtube: { w: 1280, h: 720 },
+  tiktok: { w: 1080, h: 1920 },
 };
 
 export interface EncodeRequest {
@@ -29,8 +39,22 @@ export interface EncodeRequest {
   mp4Path: string;
   timeline: ReadonlyArray<ActionTiming>;
   format: OutputFormat;
-  /** Override caption font size. Default 28 (works at 720p). */
+  /** Override caption font size. Default depends on format. */
   fontSize?: number;
+  /**
+   * Trim this many milliseconds off the beginning of the recording. Used
+   * to cut Chrome-launch + first-navigation dead air at t=0. Caption
+   * timings are shifted by the same amount so they stay in sync.
+   */
+  trimStartMs?: number;
+  /**
+   * Optional path to a music track (any format ffmpeg accepts: mp3, wav,
+   * m4a, etc). Mixed at low volume with auto fade-in/out and looped if
+   * shorter than the video. Pass null/undefined for silent output.
+   */
+  musicPath?: string | null;
+  /** Music volume multiplier. Default 0.15 (-16dB). */
+  musicVolume?: number;
 }
 
 export interface EncodeResult {
@@ -93,24 +117,30 @@ function truncate(s: string, max: number): string {
  * each gated by `enable='between(t,start,end)'` so captions only
  * appear during their action's timing window.
  *
- * Format: lower-third — black bar with rounded-feeling padding, white
- * sans-serif text, 28px at 720p.
+ * yFromBottom = pixels from the bottom of the OUTPUT canvas. Caller
+ * picks based on format (lower-third for 16:9, "lower-fifth" for 9:16
+ * vertical so the caption clears phone-UI-safe area).
  */
 function buildDrawtextChain(
   timeline: ReadonlyArray<ActionTiming>,
   fontSize: number,
+  yFromBottom: number,
+  trimStartMs: number,
 ): string {
   const filters: string[] = [];
   for (const t of timeline) {
     const caption = captionFor(t);
     if (!caption) continue;
 
-    const startSec = (t.startMs / 1000).toFixed(3);
-    const endSec = (t.endMs / 1000).toFixed(3);
+    // Shift timings to account for the trimmed lead-in.
+    const startMs = Math.max(0, t.startMs - trimStartMs);
+    const endMs = Math.max(0, t.endMs - trimStartMs);
+    if (endMs <= 0) continue;
+
+    const startSec = (startMs / 1000).toFixed(3);
+    const endSec = (endMs / 1000).toFixed(3);
     const text = escapeDrawText(caption);
 
-    // Lower-third: black box with white text, 56px from bottom, centered.
-    // box=1 + boxborderw=14 makes a padded background.
     const drawtext = [
       "drawtext=",
       `text='${text}'`,
@@ -120,7 +150,7 @@ function buildDrawtextChain(
       `:boxcolor=black@0.65`,
       `:boxborderw=14`,
       `:x=(w-text_w)/2`,
-      `:y=h-(text_h+56)`,
+      `:y=h-(text_h+${yFromBottom})`,
       `:enable='between(t,${startSec},${endSec})'`,
     ].join("");
     filters.push(drawtext);
@@ -131,28 +161,111 @@ function buildDrawtextChain(
 export async function encodeVideo(req: EncodeRequest): Promise<EncodeResult> {
   if (!ffmpegStatic) throw Errors.ffmpegNotFound();
 
-  const fontSize = req.fontSize ?? 28;
-  const filterChain = buildDrawtextChain(req.timeline, fontSize);
-  const bitrate = FORMAT_BITRATES[req.format];
+  const canvas = FORMAT_CANVAS[req.format];
+  const fontSize =
+    req.fontSize ??
+    (req.format === "tiktok" ? 44 : 28); // 9:16 video viewed on phones; bigger text
+  const yFromBottom =
+    req.format === "tiktok" ? 220 : 56; // clear TikTok UI-safe area
+  const trimStartMs = Math.max(0, req.trimStartMs ?? 0);
 
-  const args: string[] = [
-    "-y", // overwrite output
-    "-i", req.webmPath,
+  // Probe webm duration upfront so we can:
+  //   1. Cap output with -t (avoids -shortest+stream_loop hang on infinite music)
+  //   2. Schedule a precise audio fade-out 1.5s before the end
+  const webmDuration = await probeDuration(ffmpegStatic, req.webmPath);
+  // Output duration after trim; clamp to >= 0.5s so afade math stays sane.
+  const targetDuration = Math.max(
+    0.5,
+    webmDuration - trimStartMs / 1000,
+  );
+
+  // === Video filter chain ===
+  // 1. Trim leading dead air via -ss (input-side, fast).
+  // 2. Scale-to-fit inside canvas with letterbox padding.
+  // 3. Burn drawtext captions at yFromBottom from canvas bottom.
+  const drawtext = buildDrawtextChain(
+    req.timeline,
+    fontSize,
+    yFromBottom,
+    trimStartMs,
+  );
+
+  // youtube: scale-to-fit inside 1280×720 with letterbox if input AR
+  //   differs from 16:9 (handles odd headless viewport sizes).
+  // tiktok:  scale-to-fit inside 1080×1920 with black bars centered.
+  // `force_original_aspect_ratio=decrease` guarantees the scaled frame
+  // never exceeds the canvas in either dimension, so the pad target is
+  // always >= scaled input. (ow-iw)/2,(oh-ih)/2 centers it.
+  const scalePad = [
+    `scale=${canvas.w}:${canvas.h}:force_original_aspect_ratio=decrease:flags=lanczos`,
+    `pad=${canvas.w}:${canvas.h}:(ow-iw)/2:(oh-ih)/2:black`,
+    `setsar=1`,
+  ].join(",");
+
+  const videoFilter = drawtext.length > 0 ? `${scalePad},${drawtext}` : scalePad;
+
+  // === Build args ===
+  const bitrate = FORMAT_BITRATES[req.format];
+  const args: string[] = ["-y"];
+
+  // Trim from start (input-side -ss is fast and accurate enough for our
+  // multi-second trims; it seeks before decoding).
+  if (trimStartMs > 0) {
+    args.push("-ss", (trimStartMs / 1000).toFixed(3));
+  }
+  args.push("-i", req.webmPath);
+
+  // Optional music input (becomes input #1). `-stream_loop -1` makes
+  // ffmpeg loop the file indefinitely. We rely on the output `-t` flag
+  // (below) — NOT `-shortest` — to terminate the mux. `-shortest` is
+  // unreliable when one input is an infinite loop and can hang ffmpeg
+  // forever, producing a multi-GB partial file.
+  const hasMusic = !!req.musicPath;
+  if (hasMusic) {
+    args.push("-stream_loop", "-1");
+    args.push("-i", req.musicPath as string);
+  }
+
+  // Filter graph
+  if (hasMusic) {
+    const musicVolume = req.musicVolume ?? 0.15;
+    // Smooth fade-out 1.5s before the end. We know the exact duration
+    // from the upfront probe, so we can place the fade precisely.
+    const fadeOutDur = 1.5;
+    const fadeOutStart = Math.max(0, targetDuration - fadeOutDur).toFixed(3);
+    const audioFilter = [
+      `[1:a]volume=${musicVolume}`,
+      `afade=t=in:st=0:d=1.5`,
+      `afade=t=out:st=${fadeOutStart}:d=${fadeOutDur}`,
+      `aformat=channel_layouts=stereo[a]`,
+    ].join(",");
+    const filterComplex = `[0:v]${videoFilter}[v];${audioFilter}`;
+    args.push("-filter_complex", filterComplex);
+    args.push("-map", "[v]", "-map", "[a]");
+  } else {
+    args.push("-vf", videoFilter);
+    args.push("-an"); // no audio
+  }
+
+  // Hard duration cap. Required when music is `-stream_loop -1` so the
+  // mux actually terminates. Harmless for the no-music case (matches
+  // the natural webm length minus trim).
+  args.push("-t", targetDuration.toFixed(3));
+
+  // Encoder
+  args.push(
     "-c:v", "libx264",
     "-preset", "veryfast",
     "-b:v", bitrate,
     "-maxrate", bitrate,
     "-bufsize", "16M",
-    "-pix_fmt", "yuv420p", // broad compatibility (Twitter, Discord, etc)
-    "-r", "30", // 30 fps
-    "-an", // no audio for v1
+    "-pix_fmt", "yuv420p",
+    "-r", "30",
     "-movflags", "+faststart",
-  ];
-
-  if (filterChain.length > 0) {
-    args.splice(args.indexOf("-i") + 2, 0, "-vf", filterChain);
+  );
+  if (hasMusic) {
+    args.push("-c:a", "aac", "-b:a", "128k");
   }
-
   args.push(req.mp4Path);
 
   await runFfmpeg(ffmpegStatic, args);

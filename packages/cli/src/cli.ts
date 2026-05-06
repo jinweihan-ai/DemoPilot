@@ -26,8 +26,12 @@ program
     "--script <path>",
     "path to a JSON file containing an array of Actions; bypasses the LLM",
   )
-  .option("--out <path>", "output video path", "demo.webm")
-  .option("--format <preset>", "youtube | tiktok", "youtube")
+  .option("--out <path>", "output video path (.mp4 or .webm)", "demo.mp4")
+  .option(
+    "--format <preset>",
+    "youtube (1280x720) | tiktok (1080x1920 vertical letterbox)",
+    "youtube",
+  )
   .option("--profile <dir>", "DemoPilot Chrome profile dir")
   .option(
     "--download-dir <dir>",
@@ -37,6 +41,14 @@ program
     "--max-steps <n>",
     "agent-mode hard cap on LLM iterations",
     "30",
+  )
+  .option(
+    "--music <path>",
+    "optional path to a music track (mp3/wav/m4a). Looped, faded in, mixed at low volume",
+  )
+  .option(
+    "--trim <ms>",
+    "ms to cut from the recording start (default: auto-detect dead air)",
   )
   .action(
     async (
@@ -49,6 +61,8 @@ program
         profile?: string;
         downloadDir?: string;
         maxSteps: string;
+        music?: string;
+        trim?: string;
       },
     ) => {
       try {
@@ -64,6 +78,8 @@ program
             profileDir: opts.profile,
             scriptedActions: actions,
             ...(opts.downloadDir !== undefined && { downloadDir: opts.downloadDir }),
+            ...(opts.music !== undefined && { musicPath: opts.music }),
+            ...(opts.trim !== undefined && { trimStartMs: Number(opts.trim) }),
           });
           reportResult(result);
           return;

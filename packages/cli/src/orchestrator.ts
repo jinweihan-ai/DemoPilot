@@ -52,6 +52,18 @@ export interface RunRequest {
    * via SSE instead.
    */
   quiet?: boolean;
+  /**
+   * Trim this many milliseconds off the beginning of the recording in
+   * the ffmpeg pass. Captures the dead air between Chrome launch and
+   * the first action. If undefined, the orchestrator picks a sensible
+   * default — the time elapsed before the first action perform begins.
+   */
+  trimStartMs?: number;
+  /**
+   * Optional path to a music track to mix into the output. Looped if
+   * shorter than video, faded in over 1.5s, mixed at low volume.
+   */
+  musicPath?: string;
 }
 
 export interface RunResult {
@@ -371,6 +383,18 @@ export async function runDemo(request: RunRequest): Promise<RunResult> {
       const { rename } = await import("node:fs/promises");
       await rename(webmPath, finalPath);
     } else {
+      // Auto-compute trim if the caller didn't specify one. Cuts the
+      // Chrome-launch + first-paint dead air before the first user-
+      // visible action. Leave a 500ms lead-in so the cut isn't jarring.
+      const computedTrim =
+        request.trimStartMs !== undefined
+          ? request.trimStartMs
+          : timeline.length > 0
+          ? Math.max(0, Math.min(timeline[0]!.endMs - 500, 4000))
+          : 0;
+      if (computedTrim > 0) {
+        log(`auto-trim ${(computedTrim / 1000).toFixed(1)}s of dead air from start`);
+      }
       log("encoding mp4 + burning captions via ffmpeg…");
       const ffStart = Date.now();
       await encodeVideo({
@@ -378,6 +402,8 @@ export async function runDemo(request: RunRequest): Promise<RunResult> {
         mp4Path: finalPath,
         timeline,
         format: request.format,
+        trimStartMs: computedTrim,
+        ...(request.musicPath !== undefined && { musicPath: request.musicPath }),
       });
       log(`ffmpeg done (${((Date.now() - ffStart) / 1000).toFixed(1)}s)`);
       // Clean up the source webm now that we have the mp4.
