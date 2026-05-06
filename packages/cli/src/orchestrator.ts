@@ -791,22 +791,24 @@ async function performActionRaw(page: Page, action: Action): Promise<void> {
         break;
     }
   } catch (err) {
-    // Convert Playwright TimeoutError → SELECTOR_NOT_FOUND so the agent
-    // recovery branch fires. Pass through DemoPilotErrors unchanged
-    // (performUploadRaw already throws those for unresolvable inputs).
+    // Convert any action-execution failure (timeout, invalid selector
+    // syntax, element-not-attached, etc.) → SELECTOR_NOT_FOUND so the
+    // agent recovery branch fires. Pass through DemoPilotErrors
+    // unchanged. The 3-consecutive-failures cap in recordScript bails
+    // out of truly-unrecoverable situations.
     if (DemoPilotError.isDemoPilotError(err)) throw err;
-    if (err instanceof Error && err.name === "TimeoutError") {
+    if (err instanceof Error) {
       const sel =
         "selector" in action
           ? (action as { selector?: string }).selector ?? action.action
           : action.action;
+      // Surface the underlying message to the LLM so it knows WHY the
+      // selector failed (timeout vs syntax error vs not-a-file-input)
+      // and can pick something different next turn.
+      const reason = err.message.split("\n")[0]?.trim() ?? err.name;
       throw new DemoPilotError({
         code: "SELECTOR_NOT_FOUND",
-        userMessage:
-          `Couldn't perform ${action.action} on "${sel}" within 5s. ` +
-          "The selector may not match a real element, or the element " +
-          "may not be interactable (e.g. setInputFiles on a styled " +
-          'div instead of an `input[type="file"]`).',
+        userMessage: `Couldn't ${action.action} "${sel}": ${reason}`,
         retryHint: "manual",
         context: { action: action.action, selector: sel },
         cause: err,

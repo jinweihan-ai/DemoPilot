@@ -240,6 +240,20 @@ const SYSTEM_PROMPT = `You are DemoPilot's agent loop. The user gives a high-lev
 
 Selectors run through Playwright's selector engine, NOT raw CSS. They operate on real HTML tags and attributes. The accessibility digest below shows the HTML tag (button, a, input, select, textarea) — use those tags in your selectors.
 
+CRITICAL: the digest line format \`<tag> "<name>"\` is HUMAN-READABLE OUTPUT, NOT a selector. \`a "Personalize"\` in the digest means there's an <a> tag with visible text "Personalize" — to actually click it, you must translate to a real Playwright selector. Examples of CORRECT translations:
+
+  Digest line                              →  Selector
+  --------------------------------------------------------------------
+  a "Personalize"                          →  text=Personalize
+                                              OR  a:has-text("Personalize")
+  button "Get Settings"                    →  text=Get Settings
+                                              OR  button:has-text("Get Settings")
+  input[type=text] "Email (you@…)"         →  input[placeholder*="Email"]
+                                              OR  input[type=text][placeholder*="you@"]
+  select "Machine"                         →  :nth-match(select, 1)
+
+Passing the raw digest line (e.g. \`a "Personalize"\`) as a selector throws "Unexpected token" — that string is not valid Playwright/CSS syntax.
+
 Good selectors, by element type:
 - Buttons:    text=Submit  •  button:has-text("Save changes")  •  [data-testid=login]
 - Links:      text=Calculator  •  a:has-text("Get started")  •  nav >> text=Pricing
