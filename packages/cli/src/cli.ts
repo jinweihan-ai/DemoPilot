@@ -1,30 +1,88 @@
 #!/usr/bin/env node
 import { Command } from "commander";
 import { DemoPilotError, formatCost } from "demopilot-shared";
-import { loadActionScript, runDemo, type RunResult } from "./orchestrator.js";
+import {
+  loadActionScript,
+  recordScript,
+  runDemo,
+  type RecordResult,
+  type RunResult,
+} from "./orchestrator.js";
 
 const program = new Command();
 
 program
   .name("demopilot")
   .description(
-    "Natural language to demo video — type one sentence, get a polished MP4.",
+    "Natural language → demo video. Pass 1 (record): goal + URL → script.json. " +
+      "Pass 2 (run): script.json + format → video.mp4.",
   )
   .version("0.0.0");
 
-// `demopilot run "<goal>" --url <url>` (agent mode, requires ANTHROPIC_API_KEY)
-// `demopilot run "<goal>" --script <actions.json>` (scripted mode)
+// ---------------------------------------------------------------------------
+// `demopilot record "<goal>" --url <url> --out <script.json>`
+//
+// Pass 1: discovery. Drives the page via the LLM agent loop and writes a
+// replayable JSON script. No video, no cinematography — just figuring
+// out the action sequence.
+// ---------------------------------------------------------------------------
+program
+  .command("record")
+  .description(
+    "Discover an action sequence for a demo. The agent uses the LLM to " +
+      "navigate the site and writes a replayable JSON script.",
+  )
+  .argument("<goal>", "natural-language description of the workflow to demo")
+  .requiredOption("--url <url>", "starting URL for the agent")
+  .option(
+    "--out <path>",
+    "output script path (.json)",
+    "demo.demopilot.json",
+  )
+  .option("--profile <dir>", "DemoPilot Chrome profile dir")
+  .option("--max-steps <n>", "hard cap on LLM iterations", "30")
+  .action(
+    async (
+      goal: string,
+      opts: {
+        url: string;
+        out: string;
+        profile?: string;
+        maxSteps: string;
+      },
+    ) => {
+      try {
+        console.log(
+          `[demopilot] recording "${goal}" starting at ${opts.url}…`,
+        );
+        const result = await recordScript({
+          goal,
+          startUrl: opts.url,
+          outputPath: opts.out,
+          maxSteps: Number(opts.maxSteps),
+          ...(opts.profile !== undefined && { profileDir: opts.profile }),
+        });
+        reportRecord(result);
+      } catch (err) {
+        die(err);
+      }
+    },
+  );
+
+// ---------------------------------------------------------------------------
+// `demopilot run --script <path> --out <video.mp4>`
+//
+// Pass 2: render. Replays a previously-recorded script with full
+// cinematography and ffmpeg post-processing. No LLM cost, no variance.
+// ---------------------------------------------------------------------------
 program
   .command("run")
-  .description("Run a demo end-to-end and produce a video.")
-  .argument("<goal>", "natural-language description of the workflow to demo")
-  .option(
-    "--url <url>",
-    "starting URL (required in agent mode; ignored in scripted mode)",
+  .description(
+    "Render a recorded action script as a polished demo video.",
   )
-  .option(
+  .requiredOption(
     "--script <path>",
-    "path to a JSON file containing an array of Actions; bypasses the LLM",
+    "path to a script JSON (produced by `demopilot record` or hand-written)",
   )
   .option("--out <path>", "output video path (.mp4 or .webm)", "demo.mp4")
   .option(
@@ -36,11 +94,6 @@ program
   .option(
     "--download-dir <dir>",
     "where to save files downloaded during the demo (default: ~/Desktop)",
-  )
-  .option(
-    "--max-steps <n>",
-    "agent-mode hard cap on LLM iterations",
-    "30",
   )
   .option(
     "--music <path>",
@@ -55,77 +108,44 @@ program
     "explicit recording viewport (e.g. 900x720). Default: 1280x720, with auto-probe shrinking for --format tiktok when the page has side whitespace",
   )
   .action(
-    async (
-      goal: string,
-      opts: {
-        url?: string;
-        script?: string;
-        out: string;
-        format: "youtube" | "tiktok";
-        profile?: string;
-        downloadDir?: string;
-        maxSteps: string;
-        music?: string;
-        trim?: string;
-        viewport?: string;
-      },
-    ) => {
+    async (opts: {
+      script: string;
+      out: string;
+      format: "youtube" | "tiktok";
+      profile?: string;
+      downloadDir?: string;
+      music?: string;
+      trim?: string;
+      viewport?: string;
+    }) => {
       try {
         const viewportOverride = parseViewport(opts.viewport);
-        if (opts.script) {
-          const actions = await loadActionScript(opts.script);
-          console.log(
-            `[demopilot] running ${actions.length} actions for "${goal}"…`,
-          );
-          const result = await runDemo({
-            goal,
-            outputPath: opts.out,
-            format: opts.format,
-            profileDir: opts.profile,
-            scriptedActions: actions,
-            ...(opts.downloadDir !== undefined && { downloadDir: opts.downloadDir }),
-            ...(opts.music !== undefined && { musicPath: opts.music }),
-            ...(opts.trim !== undefined && { trimStartMs: Number(opts.trim) }),
-            ...(viewportOverride && { viewportOverride }),
-          });
-          reportResult(result);
-          return;
-        }
-
-        if (!opts.url) {
-          console.error(
-            "[demopilot] agent mode requires --url <starting-url>. Or pass --script <actions.json> for scripted mode.",
-          );
-          process.exit(2);
-        }
-
+        const loaded = await loadActionScript(opts.script);
+        const label = loaded.goal ?? "demo";
         console.log(
-          `[demopilot] agent mode: "${goal}" starting at ${opts.url}`,
+          `[demopilot] running ${loaded.actions.length} actions for "${label}"…`,
         );
         const result = await runDemo({
-          goal,
           outputPath: opts.out,
           format: opts.format,
-          profileDir: opts.profile,
-          startUrl: opts.url,
-          maxSteps: Number(opts.maxSteps),
+          ...(loaded.goal !== undefined && { goal: loaded.goal }),
+          ...(opts.profile !== undefined && { profileDir: opts.profile }),
+          scriptedActions: loaded.actions,
           ...(opts.downloadDir !== undefined && { downloadDir: opts.downloadDir }),
+          ...(opts.music !== undefined && { musicPath: opts.music }),
+          ...(opts.trim !== undefined && { trimStartMs: Number(opts.trim) }),
           ...(viewportOverride && { viewportOverride }),
         });
-        reportResult(result);
+        reportRun(result);
       } catch (err) {
-        if (DemoPilotError.isDemoPilotError(err)) {
-          console.error(`[demopilot] ${err.code}: ${err.userMessage}`);
-          if (err.context) console.error("  context:", err.context);
-        } else {
-          console.error("[demopilot] error:", err);
-        }
-        process.exit(1);
+        die(err);
       }
     },
   );
 
-// `demopilot serve` — stub for Days 3-7.
+// ---------------------------------------------------------------------------
+// Stubs for the v1 daemon + extension flow (Days 3-7).
+// ---------------------------------------------------------------------------
 program
   .command("serve")
   .description("Start the DemoPilot daemon (v1, called by the extension's native host).")
@@ -137,7 +157,6 @@ program
     process.exit(0);
   });
 
-// `demopilot install` — stub for Days 3-7.
 program
   .command("install")
   .description("Install the native messaging host (one-time, per Chrome profile).")
@@ -145,6 +164,10 @@ program
     console.log("[demopilot] install not yet implemented (v1)");
     process.exit(0);
   });
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
 
 /**
  * Parse a `WxH` string (e.g. "900x720") into { width, height }. Returns
@@ -173,7 +196,20 @@ function parseViewport(
   return { width, height };
 }
 
-function reportResult(result: RunResult): void {
+function reportRecord(result: RecordResult): void {
+  console.log(
+    `\n[demopilot] recorded ${result.actions.length} actions in ${result.durationSeconds.toFixed(1)}s → ${result.scriptPath}`,
+  );
+  const { inputTokens, outputTokens, usd, modelId } = result.cost;
+  console.log(
+    `  $ ${formatCost(usd)} • ${inputTokens} in / ${outputTokens} out tokens • ${modelId}`,
+  );
+  console.log(
+    `\n  Replay with:\n    demopilot run --script ${result.scriptPath} --out demo.mp4`,
+  );
+}
+
+function reportRun(result: RunResult): void {
   // The orchestrator streams per-action lines live. This is just the
   // wrap-up summary printed AFTER the run.
   console.log(
@@ -182,12 +218,16 @@ function reportResult(result: RunResult): void {
   for (const d of result.downloads) {
     console.log(`  ↓ saved ${d.filename} → ${d.savedTo}`);
   }
-  if (result.cost) {
-    const { inputTokens, outputTokens, usd, modelId } = result.cost;
-    console.log(
-      `  $ ${formatCost(usd)} • ${inputTokens} in / ${outputTokens} out tokens • ${modelId}`,
-    );
+}
+
+function die(err: unknown): never {
+  if (DemoPilotError.isDemoPilotError(err)) {
+    console.error(`[demopilot] ${err.code}: ${err.userMessage}`);
+    if (err.context) console.error("  context:", err.context);
+  } else {
+    console.error("[demopilot] error:", err);
   }
+  process.exit(1);
 }
 
 program.parseAsync(process.argv).catch((err) => {
