@@ -129,6 +129,14 @@ export async function runDemo(request: RunRequest): Promise<RunResult> {
       Object.defineProperty(navigator, "webdriver", { get: () => undefined });
     });
 
+    // Cinematographer comes first because the download handler below
+    // captures it in a closure to flash the faux download bar.
+    const cinematographer = createCinematographer();
+    // Register the cursor + chrome-bar init script BEFORE any page
+    // navigation so it injects on the first goto. addInitScript on the
+    // context applies to every page in it.
+    await cinematographer.install(context);
+
     // Capture downloads to the configured directory. Default: ~/Desktop.
     // Set downloadDir = null to ignore downloads entirely.
     // Note: `download` events fire on Page, not BrowserContext, so we hook
@@ -147,6 +155,8 @@ export async function runDemo(request: RunRequest): Promise<RunResult> {
             const savedTo = join(downloadDir, filename);
             await download.saveAs(savedTo);
             downloads.push({ filename, savedTo });
+            // Flash the faux download bar so the viewer sees the file land.
+            cinematographer.showDownload(p, filename).catch(() => {});
           } catch {
             // Best-effort; don't fail the run on a download save error.
           }
@@ -170,12 +180,6 @@ export async function runDemo(request: RunRequest): Promise<RunResult> {
       // Also hook the existing initial page.
       for (const p of context.pages()) wirePage(p);
     }
-
-    const cinematographer = createCinematographer();
-    // Register the cursor init script BEFORE any page navigation so it
-    // injects on the first goto. addInitScript on the context applies to
-    // every page in it.
-    await cinematographer.install(context);
 
     const page: Page =
       context.pages()[0] ?? (await context.newPage());

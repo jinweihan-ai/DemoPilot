@@ -35,10 +35,15 @@ export interface CinematographerConfig {
 }
 
 const DEFAULTS: Required<CinematographerConfig> = {
-  cursorAnimationMs: 400,
-  dwellMs: 200,
-  postActionMs: 600,
-  rippleMs: 300,
+  // Slower than 400 — viewer sees a real trajectory, not a teleport.
+  // requestAnimationFrame interpolation makes movement frame-perfect.
+  cursorAnimationMs: 700,
+  // Longer dwell at target before the click — looks deliberate.
+  dwellMs: 300,
+  // After-action pause: long enough for a popover/dropdown to settle and
+  // for the viewer to register the result.
+  postActionMs: 900,
+  rippleMs: 350,
   selectorTimeoutMs: 10000,
 };
 
@@ -52,6 +57,13 @@ export interface Cinematographer {
   perform(page: Page, action: Action): Promise<ActionTiming>;
   getTimeline(): ReadonlyArray<ActionTiming>;
   resetTimeline(): void;
+  /**
+   * Flash the faux download notification at the bottom-left of the
+   * viewport. The orchestrator calls this from its Page `download` event
+   * listener so the viewer sees something happen on screen when files
+   * land on disk.
+   */
+  showDownload(page: Page, filename: string): Promise<void>;
 }
 
 /**
@@ -65,17 +77,10 @@ function buildCursorInjectorScript(config: Required<CinematographerConfig>): str
 (function () {
   if (window.__demopilotCursor) return;
 
-  // The init script fires very early — sometimes before <html> is fully
-  // parsed. If documentElement is null, defer setup until DOMContentLoaded.
   function setup() {
     if (window.__demopilotCursor) return;
     const root = document.documentElement || document.body;
-    if (!root) {
-      // Try again on next tick; documentElement should exist after parser
-      // creates it.
-      setTimeout(setup, 0);
-      return;
-    }
+    if (!root) { setTimeout(setup, 0); return; }
     install(root);
   }
 
@@ -87,66 +92,285 @@ function buildCursorInjectorScript(config: Required<CinematographerConfig>): str
 
   function install(parent) {
     if (window.__demopilotCursor) return;
-    // Shadow-DOM host for style isolation.
     const host = document.createElement("div");
-    host.id = "__demopilot_cursor_host";
+    host.id = "__demopilot_overlay_host";
     host.style.cssText = "position:fixed;top:0;left:0;width:0;height:0;pointer-events:none;z-index:2147483647";
     parent.appendChild(host);
     const root = host.attachShadow({ mode: "open" });
 
-  const tpl = document.createElement("template");
-  tpl.innerHTML = \`
-    <style>
-      :host { all: initial; }
-      .cursor {
-        position: fixed;
-        width: 22px;
-        height: 26px;
-        left: 0;
-        top: 0;
-        pointer-events: none;
-        will-change: transform;
-        transform: translate3d(0, 0, 0);
-        transition: transform ${config.cursorAnimationMs}ms cubic-bezier(0.4, 0.0, 0.2, 1);
-        filter: drop-shadow(0 2px 3px rgba(0,0,0,0.4));
-      }
-      .ripple {
-        position: fixed;
-        width: 44px;
-        height: 44px;
-        border-radius: 50%;
-        border: 2px solid rgba(54, 175, 255, 0.85);
-        background: rgba(54, 175, 255, 0.12);
-        pointer-events: none;
-        opacity: 0;
-        transform: translate(-50%, -50%) scale(0.4);
-        animation: __demopilot_ripple ${config.rippleMs}ms cubic-bezier(0, 0, 0.2, 1) forwards;
-      }
-      @keyframes __demopilot_ripple {
-        0%   { opacity: 1; transform: translate(-50%, -50%) scale(0.4); }
-        100% { opacity: 0; transform: translate(-50%, -50%) scale(2.0); }
-      }
-    </style>
-    <div class="cursor">
-      <svg width="22" height="26" viewBox="0 0 22 26" xmlns="http://www.w3.org/2000/svg">
-        <path d="M1 1 L1 20 L6 16 L9 24 L13 22 L10 14 L18 14 Z"
-              fill="white" stroke="#111" stroke-width="1.5" stroke-linejoin="round"/>
-      </svg>
-    </div>
-  \`;
-  root.appendChild(tpl.content.cloneNode(true));
+    const tpl = document.createElement("template");
+    tpl.innerHTML = \`
+      <style>
+        :host { all: initial; }
 
-  const cursor = root.querySelector(".cursor");
-  let currentX = 20;
-  let currentY = 20;
-  cursor.style.transform = \`translate3d(\${currentX}px, \${currentY}px, 0)\`;
+        /* === Faux Chrome address bar at top === */
+        .chrome-bar {
+          position: fixed;
+          top: 0;
+          left: 0;
+          right: 0;
+          height: 38px;
+          background: linear-gradient(180deg, #DEE1E6 0%, #DEE1E6 100%);
+          border-bottom: 1px solid #B0B5BD;
+          display: flex;
+          align-items: center;
+          padding: 0 12px;
+          gap: 10px;
+          font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
+          z-index: 2147483646;
+          box-sizing: border-box;
+        }
+        .chrome-traffic { display: flex; gap: 8px; align-items: center; margin-right: 4px; }
+        .chrome-dot { width: 12px; height: 12px; border-radius: 50%; }
+        .chrome-dot.red    { background: #FF5F56; border: 0.5px solid #E0443E; }
+        .chrome-dot.yellow { background: #FFBD2E; border: 0.5px solid #DEA123; }
+        .chrome-dot.green  { background: #27C93F; border: 0.5px solid #1AAB29; }
+
+        .chrome-arrows { display: flex; gap: 4px; color: #5F6368; }
+        .chrome-arrow { width: 24px; height: 24px; display: flex; align-items: center; justify-content: center; border-radius: 50%; font-size: 16px; }
+        .chrome-arrow.disabled { color: #B0B5BD; }
+
+        .chrome-url {
+          flex: 1;
+          height: 26px;
+          background: #FFFFFF;
+          border: 1px solid #C8CCD1;
+          border-radius: 13px;
+          padding: 0 12px;
+          display: flex;
+          align-items: center;
+          font-size: 12px;
+          color: #202124;
+          overflow: hidden;
+          white-space: nowrap;
+          text-overflow: ellipsis;
+          font-feature-settings: "tnum";
+        }
+        .chrome-url .lock {
+          width: 12px;
+          height: 12px;
+          margin-right: 6px;
+          color: #5F6368;
+          flex: 0 0 12px;
+        }
+        .chrome-url .scheme { color: #5F6368; }
+        .chrome-url .host { color: #202124; font-weight: 500; }
+        .chrome-url .rest { color: #5F6368; }
+
+        /* === Faux download bar at bottom === */
+        .download-bar {
+          position: fixed;
+          left: 12px;
+          bottom: 12px;
+          background: #FFFFFF;
+          border: 1px solid #C8CCD1;
+          border-radius: 8px;
+          padding: 8px 14px;
+          font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
+          font-size: 12px;
+          color: #202124;
+          box-shadow: 0 4px 16px rgba(0,0,0,0.15);
+          display: flex;
+          align-items: center;
+          gap: 10px;
+          opacity: 0;
+          transform: translateY(8px);
+          transition: opacity 280ms ease-out, transform 280ms ease-out;
+          z-index: 2147483646;
+          max-width: 360px;
+        }
+        .download-bar.show {
+          opacity: 1;
+          transform: translateY(0);
+        }
+        .download-bar .icon {
+          width: 16px;
+          height: 16px;
+          color: #1A73E8;
+        }
+        .download-bar .filename {
+          color: #202124;
+          font-weight: 500;
+          overflow: hidden;
+          white-space: nowrap;
+          text-overflow: ellipsis;
+        }
+        .download-bar .label {
+          color: #5F6368;
+          flex: 0 0 auto;
+        }
+
+        /* === Cursor === */
+        .cursor {
+          position: fixed;
+          width: 16px;
+          height: 22px;
+          left: 0;
+          top: 0;
+          pointer-events: none;
+          will-change: transform;
+          transform: translate3d(20px, 50px, 0);
+          filter: drop-shadow(0 1px 2px rgba(0,0,0,0.35));
+        }
+        .ripple {
+          position: fixed;
+          width: 36px;
+          height: 36px;
+          border-radius: 50%;
+          border: 2px solid rgba(54, 175, 255, 0.85);
+          background: rgba(54, 175, 255, 0.10);
+          pointer-events: none;
+          opacity: 0;
+          transform: translate(-50%, -50%) scale(0.4);
+          animation: __demopilot_ripple ${config.rippleMs}ms cubic-bezier(0, 0, 0.2, 1) forwards;
+        }
+        @keyframes __demopilot_ripple {
+          0%   { opacity: 1; transform: translate(-50%, -50%) scale(0.4); }
+          100% { opacity: 0; transform: translate(-50%, -50%) scale(2.0); }
+        }
+      </style>
+
+      <div class="chrome-bar">
+        <div class="chrome-traffic">
+          <div class="chrome-dot red"></div>
+          <div class="chrome-dot yellow"></div>
+          <div class="chrome-dot green"></div>
+        </div>
+        <div class="chrome-arrows">
+          <div class="chrome-arrow disabled">‹</div>
+          <div class="chrome-arrow disabled">›</div>
+          <div class="chrome-arrow">⟳</div>
+        </div>
+        <div class="chrome-url">
+          <svg class="lock" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2">
+            <rect x="2.5" y="5" width="7" height="5" rx="1"/>
+            <path d="M4 5 V3.5 a2 2 0 0 1 4 0 V5"/>
+          </svg>
+          <span class="urltext"></span>
+        </div>
+      </div>
+
+      <div class="download-bar">
+        <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+          <path d="M8 2 V11 M4 8 L8 12 L12 8 M3 13 H13"/>
+        </svg>
+        <span class="filename"></span>
+        <span class="label">Downloaded</span>
+      </div>
+
+      <div class="cursor">
+        <svg width="16" height="22" viewBox="0 0 16 22" xmlns="http://www.w3.org/2000/svg">
+          <!-- Real macOS-style pointer: thinner, taller proportions -->
+          <path d="M1 1 L1 16 L4.5 13 L7 19.5 L9.5 18.5 L7.2 12.5 L12.5 12.5 Z"
+                fill="#FFFFFF" stroke="#1F1F1F" stroke-width="1" stroke-linejoin="round"/>
+        </svg>
+      </div>
+    \`;
+    root.appendChild(tpl.content.cloneNode(true));
+
+    const cursor = root.querySelector(".cursor");
+    const urlText = root.querySelector(".urltext");
+    const downloadBar = root.querySelector(".download-bar");
+    const downloadFilename = root.querySelector(".download-bar .filename");
+
+    // === Cursor position state, persisted across same-origin navigations ===
+    let currentX, currentY;
+    try {
+      const stored = sessionStorage.getItem("__demopilotCursorPos");
+      if (stored) {
+        const p = JSON.parse(stored);
+        currentX = p.x; currentY = p.y;
+      }
+    } catch (_) {}
+    if (typeof currentX !== "number") currentX = 20;
+    if (typeof currentY !== "number") currentY = 50;
+    cursor.style.transform = \`translate3d(\${currentX}px, \${currentY}px, 0)\`;
+
+    function persistPosition() {
+      try {
+        sessionStorage.setItem("__demopilotCursorPos", JSON.stringify({ x: currentX, y: currentY }));
+      } catch (_) {}
+    }
+
+    // === Address bar URL renderer ===
+    function renderUrl() {
+      try {
+        const u = new URL(window.location.href);
+        urlText.innerHTML = "";
+        const scheme = document.createElement("span");
+        scheme.className = "scheme";
+        scheme.textContent = u.protocol + "//";
+        const host = document.createElement("span");
+        host.className = "host";
+        host.textContent = u.host;
+        const rest = document.createElement("span");
+        rest.className = "rest";
+        rest.textContent = u.pathname + u.search + u.hash;
+        urlText.appendChild(scheme);
+        urlText.appendChild(host);
+        urlText.appendChild(rest);
+      } catch (_) {
+        urlText.textContent = window.location.href;
+      }
+    }
+    renderUrl();
+    window.addEventListener("popstate", renderUrl);
+    window.addEventListener("hashchange", renderUrl);
+    // Hook history.pushState / replaceState so SPA nav updates the bar.
+    const origPush = history.pushState;
+    const origReplace = history.replaceState;
+    history.pushState = function () { const r = origPush.apply(this, arguments); renderUrl(); return r; };
+    history.replaceState = function () { const r = origReplace.apply(this, arguments); renderUrl(); return r; };
+
+    // === Ease cubic-in-out for cursor animation ===
+    function easeInOutCubic(t) {
+      return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+    }
+
+    let activeAnimation = null;
 
     window.__demopilotCursor = {
       animateTo(x, y, ms) {
-        currentX = x;
-        currentY = y;
-        cursor.style.transitionDuration = (ms || ${config.cursorAnimationMs}) + "ms";
-        cursor.style.transform = \`translate3d(\${x}px, \${y}px, 0)\`;
+        // Cancel any in-flight animation so we don't double-animate.
+        if (activeAnimation) {
+          cancelAnimationFrame(activeAnimation);
+          activeAnimation = null;
+        }
+        const startX = currentX;
+        const startY = currentY;
+        const startT = performance.now();
+        const duration = ms || ${config.cursorAnimationMs};
+        const target = { x: x, y: y };
+
+        function step(t) {
+          const p = Math.min(1, (t - startT) / duration);
+          const e = easeInOutCubic(p);
+          // Slight arc: curve perpendicular to the straight-line path so
+          // the trajectory looks more natural than a ruler-line.
+          const dx = target.x - startX;
+          const dy = target.y - startY;
+          const dist = Math.sqrt(dx * dx + dy * dy);
+          // Arc amplitude ≈ 8% of distance, capped at 40px. Looks natural
+          // on long paths; barely visible on short ones.
+          const arcAmp = Math.min(40, dist * 0.08);
+          // Perpendicular direction: normalize (dx,dy) and rotate 90°.
+          const nx = dist > 0 ? -dy / dist : 0;
+          const ny = dist > 0 ?  dx / dist : 0;
+          const arc = arcAmp * Math.sin(Math.PI * p);
+
+          const cx = startX + dx * e + nx * arc;
+          const cy = startY + dy * e + ny * arc;
+          cursor.style.transform = \`translate3d(\${cx}px, \${cy}px, 0)\`;
+          if (p < 1) {
+            activeAnimation = requestAnimationFrame(step);
+          } else {
+            currentX = target.x;
+            currentY = target.y;
+            persistPosition();
+            activeAnimation = null;
+          }
+        }
+        activeAnimation = requestAnimationFrame(step);
       },
       ripple(x, y) {
         const r = document.createElement("div");
@@ -159,8 +383,18 @@ function buildCursorInjectorScript(config: Required<CinematographerConfig>): str
       position() {
         return { x: currentX, y: currentY };
       },
+      showDownload(filename) {
+        if (downloadFilename) downloadFilename.textContent = filename;
+        if (downloadBar) {
+          downloadBar.classList.add("show");
+          // Auto-hide after 4s. The orchestrator may also call hide explicitly.
+          setTimeout(function () {
+            if (downloadBar) downloadBar.classList.remove("show");
+          }, 4000);
+        }
+      },
     };
-  } // end install
+  }
 })();
 `.trim();
 }
@@ -376,7 +610,22 @@ class CinematographerImpl implements Cinematographer {
       throw Errors.selectorNotFound(selector, this.timeline.length);
     }
 
-    await locator.scrollIntoViewIfNeeded({ timeout: 2000 }).catch(() => {});
+    // Scroll the target to the vertical CENTER of the viewport (not just
+    // "into view"). Better video framing — the action lands where the
+    // viewer is already looking. block:'center' uses the viewport's
+    // midline; smooth gives a visible scroll motion before the click.
+    await locator
+      .evaluate((el) => {
+        (el as HTMLElement).scrollIntoView({
+          block: "center",
+          inline: "center",
+          behavior: "smooth",
+        });
+      })
+      .catch(() => {});
+    // Wait for smooth scroll to settle. Page-driven smooth scroll typically
+    // completes in ~400ms; padding to 500ms catches slower cases.
+    await page.waitForTimeout(500);
 
     const box = await locator.boundingBox();
     if (!box) throw Errors.selectorNotFound(selector, this.timeline.length);
@@ -399,6 +648,21 @@ class CinematographerImpl implements Cinematographer {
     );
 
     return locator;
+  }
+
+  /**
+   * Flash the faux download notification at the bottom-left of the viewport.
+   * Called by the orchestrator when a Page download event fires.
+   */
+  async showDownload(page: Page, filename: string): Promise<void> {
+    await page
+      .evaluate((name) => {
+        const w = globalThis as unknown as {
+          __demopilotCursor?: { showDownload(name: string): void };
+        };
+        w.__demopilotCursor?.showDownload(name);
+      }, filename)
+      .catch(() => {});
   }
 }
 
