@@ -998,7 +998,7 @@ class CinematographerImpl implements Cinematographer {
   }
 
   private async performNavigate(page: Page, url: string): Promise<void> {
-    await page.goto(url, { waitUntil: "domcontentloaded", timeout: 15000 });
+    await page.goto(url, { waitUntil: "domcontentloaded", timeout: 30000 });
     // Cursor survives via addInitScript reinjection. Brief pause for first paint.
     await page.waitForTimeout(this.config.postActionMs);
   }

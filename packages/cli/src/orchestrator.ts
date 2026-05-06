@@ -181,7 +181,7 @@ async function probeContentWidth(
     const page = await browser.newPage({ viewport: baseline });
     await page.goto(url, {
       waitUntil: "domcontentloaded",
-      timeout: 15000,
+      timeout: 30000,
     });
     // Let async layout (web fonts, hydration, hero images) settle. 800ms
     // is enough for typical SaaS landing pages without dragging the
@@ -594,7 +594,10 @@ export async function recordScript(
     const page = context.pages()[0] ?? (await context.newPage());
 
     // First navigate. Always emit it as the opening action so the saved
-    // script is replayable from the URL alone.
+    // script is replayable from the URL alone. Wrapped in a single
+    // retry: this navigate is OUTSIDE the agent retry loop, so a
+    // transient slow-cold-start would otherwise kill the run before
+    // the LLM gets a chance to do anything.
     const openIntent = `Open ${new URL(request.startUrl).hostname}`;
     log(`navigating to ${request.startUrl}…`);
     const navStart = Date.now();
@@ -603,7 +606,14 @@ export async function recordScript(
       url: request.startUrl,
       intent: openIntent,
     };
-    await performActionRaw(page, openAction);
+    try {
+      await performActionRaw(page, openAction);
+    } catch (err) {
+      log(
+        `first navigate failed (${(err as Error).message.split("\n")[0]}); retrying once…`,
+      );
+      await performActionRaw(page, openAction);
+    }
     log(`navigated (${((Date.now() - navStart) / 1000).toFixed(1)}s)`);
 
     const recordedActions: Action[] = [openAction];
@@ -770,7 +780,7 @@ async function performActionRaw(page: Page, action: Action): Promise<void> {
       case "navigate":
         await page.goto(action.url, {
           waitUntil: "domcontentloaded",
-          timeout: 15000,
+          timeout: 30000,
         });
         // Brief settle so client-side hydration finishes before the LLM probes.
         await page.waitForTimeout(400);
