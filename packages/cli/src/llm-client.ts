@@ -86,6 +86,15 @@ export interface LLMSession {
   totalOutput: number;
   /** Whether this is turn 1 (used to embed the goal in the first user msg). */
   turnsCompleted: number;
+  /**
+   * The action tool_use_id from the previous turn that hasn't yet been
+   * paired with a tool_result. Anthropic enforces "every tool_use must
+   * be followed by a tool_result in the next user message"; the action
+   * we return is itself a tool_use, so the next nextAction() call must
+   * include a tool_result for it (reporting success or failure based
+   * on what the orchestrator did with the action).
+   */
+  pendingActionToolUseId?: string;
 }
 
 export function createLLMSession(): LLMSession {
@@ -475,20 +484,40 @@ class AnthropicClient implements LLMClient {
       .filter((line): line is string => line !== null)
       .join("\n");
 
-    session.messages.push({
-      role: "user",
-      content: [
-        {
-          type: "image",
-          source: {
-            type: "base64",
-            media_type: "image/png",
-            data: request.screenshotBase64,
-          },
-        },
-        { type: "text", text: userText },
-      ],
+    // Build the new user message. If the previous turn's action is
+    // still pending (its tool_use is the most recent assistant block,
+    // unpaired), Anthropic requires we prepend a tool_result for it
+    // here. The orchestrator-side outcome of that action lives in
+    // request.history's last entry.
+    const userContent: Array<
+      | Anthropic.Messages.TextBlockParam
+      | Anthropic.Messages.ImageBlockParam
+      | Anthropic.Messages.ToolResultBlockParam
+    > = [];
+    if (session.pendingActionToolUseId) {
+      const prev = request.history[request.history.length - 1];
+      const ok = prev?.success ?? true;
+      const errMsg = prev?.error ?? "(unknown error)";
+      userContent.push({
+        type: "tool_result",
+        tool_use_id: session.pendingActionToolUseId,
+        is_error: !ok,
+        content: ok
+          ? "Action executed successfully."
+          : `Action FAILED: ${errMsg}`,
+      });
+      session.pendingActionToolUseId = undefined;
+    }
+    userContent.push({
+      type: "image",
+      source: {
+        type: "base64",
+        media_type: "image/png",
+        data: request.screenshotBase64,
+      },
     });
+    userContent.push({ type: "text", text: userText });
+    session.messages.push({ role: "user", content: userContent });
 
     // Tools available this turn: actions always, code tools only when
     // sourceRoot is set. Within the inner tool loop, code tools are
@@ -542,10 +571,12 @@ class AnthropicClient implements LLMClient {
 
       // If any tool_use is a real action (or done), it's the turn's
       // outcome. Append the assistant's response so the next turn
-      // sees its own reasoning, then return.
+      // sees its own reasoning, record the action's tool_use_id so
+      // we pair it with a tool_result on the next turn, then return.
       const actionTool = toolUses.find((t) => !isCodeToolName(t.name));
       if (actionTool) {
         session.messages.push({ role: "assistant", content: response.content });
+        session.pendingActionToolUseId = actionTool.id;
         // Trim old turns to keep the context window bounded for long demos.
         trimSession(session);
         session.turnsCompleted += 1;
