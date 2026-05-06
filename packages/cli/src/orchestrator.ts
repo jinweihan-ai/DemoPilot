@@ -193,7 +193,10 @@ export async function runDemo(request: RunRequest): Promise<RunResult> {
         intent: `Open ${new URL(request.startUrl as string).hostname}`,
       });
 
-      const history: Action[] = [];
+      const history: Array<{ action: Action; success: boolean; error?: string }> = [];
+      let consecutiveFailures = 0;
+      const MAX_CONSECUTIVE_FAILURES = 3;
+
       for (let step = 0; step < maxSteps; step++) {
         // Capture page state for the LLM.
         const screenshotBuf = await page.screenshot({ type: "png", fullPage: false });
@@ -213,9 +216,37 @@ export async function runDemo(request: RunRequest): Promise<RunResult> {
         totalOutput += response.usage.outputTokens;
         modelId = response.modelId;
 
-        await cinematographer.perform(page, response.action);
-        history.push(response.action);
-        if (response.action.action === "done") break;
+        try {
+          await cinematographer.perform(page, response.action);
+          history.push({ action: response.action, success: true });
+          consecutiveFailures = 0;
+          if (response.action.action === "done") break;
+        } catch (err) {
+          // Recoverable: selector errors. Tell the LLM, let it try again.
+          if (
+            DemoPilotError.isDemoPilotError(err) &&
+            (err.code === "SELECTOR_NOT_FOUND" ||
+              err.code === "PLAYWRIGHT_TIMEOUT")
+          ) {
+            consecutiveFailures++;
+            history.push({
+              action: response.action,
+              success: false,
+              error: err.userMessage,
+            });
+            if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
+              throw new DemoPilotError({
+                code: "PLAYWRIGHT_TIMEOUT",
+                userMessage: `Agent stalled: ${MAX_CONSECUTIVE_FAILURES} consecutive selector errors. Last: ${err.userMessage}`,
+                retryHint: "manual",
+                context: { lastError: err.context, history },
+              });
+            }
+            continue;
+          }
+          // Unrecoverable: bubble up.
+          throw err;
+        }
       }
     } else {
       for (const action of request.scriptedActions as ReadonlyArray<Action>) {
@@ -320,6 +351,29 @@ async function captureAccessibilityDigest(page: Page): Promise<string> {
         return true;
       }
 
+      function nearbyLabel(el: AnyEl): string {
+        // Sibling label: <div><label>Machine</label><select>…</select></div>
+        const prev = el.previousElementSibling;
+        if (prev && prev.tagName === "LABEL" && prev.textContent) {
+          return prev.textContent;
+        }
+        // <label for="id">…</label>
+        const id = el.id;
+        if (id) {
+          const lbl = document.querySelector(`label[for="${id}"]`);
+          if (lbl?.textContent) return lbl.textContent;
+        }
+        // <label>…<select/>…</label>
+        const parentLabel = el.closest("label");
+        if (parentLabel?.textContent) {
+          // Subtract the element's own text from the label's text.
+          const own = el.textContent ?? "";
+          const txt = parentLabel.textContent.replace(own, "").trim();
+          if (txt) return txt;
+        }
+        return "";
+      }
+
       function name(el: AnyEl): string {
         const aria = el.getAttribute("aria-label");
         if (aria) return aria;
@@ -329,35 +383,41 @@ async function captureAccessibilityDigest(page: Page): Promise<string> {
           if (ref?.textContent) return ref.textContent;
         }
         const tag = el.tagName.toLowerCase();
+        const label = nearbyLabel(el);
         if (tag === "input" || tag === "textarea") {
           const placeholder = el.getAttribute("placeholder");
+          // For inputs: prefer label, fall back to placeholder.
+          if (label) return placeholder ? `${label} (${placeholder})` : label;
           if (placeholder) return placeholder;
-          const id = el.id;
-          if (id) {
-            const lbl = document.querySelector(`label[for="${id}"]`);
-            if (lbl?.textContent) return lbl.textContent;
+        }
+        if (tag === "select") {
+          // For selects: prefer the label; show the currently-selected
+          // option text as a hint about what's there.
+          const selectedText =
+            el.options?.[el.selectedIndex]?.textContent?.trim() ?? "";
+          if (label) {
+            return selectedText ? `${label} (currently: ${selectedText})` : label;
           }
-          const parentLabel = el.closest("label");
-          if (parentLabel?.textContent) return parentLabel.textContent;
+          return selectedText;
         }
         return el.textContent ?? "";
       }
 
+      // Emit the HTML tag as the role (so the LLM picks selectors that
+      // match real Playwright/CSS syntax). Fall back to explicit role for
+      // semantic <div role="..."> patterns.
       function role(el: AnyEl): string {
-        const explicit = el.getAttribute("role");
-        if (explicit) return explicit;
         const tag = el.tagName.toLowerCase();
-        if (tag === "a" && el.href) return "link";
+        if (tag === "a") return "a";
         if (tag === "button") return "button";
         if (tag === "input") {
           const t = (el.type ?? "").toLowerCase();
-          if (t === "checkbox" || t === "radio") return t;
-          if (t === "submit" || t === "button") return "button";
-          if (t === "search") return "searchbox";
-          return "textbox";
+          return t ? `input[type=${t}]` : "input";
         }
-        if (tag === "textarea") return "textbox";
-        if (tag === "select") return "combobox";
+        if (tag === "textarea") return "textarea";
+        if (tag === "select") return "select";
+        const explicit = el.getAttribute("role");
+        if (explicit) return `${tag}[role=${explicit}]`;
         return tag;
       }
 
@@ -370,13 +430,7 @@ async function captureAccessibilityDigest(page: Page): Promise<string> {
         if (out.length >= MAX) break;
         if (!isVisible(el)) continue;
         const r = role(el);
-        if (
-          r === "presentation" ||
-          r === "none" ||
-          r === "generic" ||
-          r === "div" ||
-          r === "span"
-        ) continue;
+        if (r === "div" || r === "span") continue;
         const n = clip(name(el));
         const flags: string[] = [];
         if (el.disabled) flags.push("disabled");

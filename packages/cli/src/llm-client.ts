@@ -33,8 +33,13 @@ export interface LLMRequest {
    * model pick selectors that don't require pure-vision OCR.
    */
   accessibilityDigest: string;
-  /** Actions taken so far (for context). */
-  history: ReadonlyArray<Action>;
+  /** Action attempts so far, with success/failure outcomes for context. */
+  history: ReadonlyArray<{
+    action: Action;
+    success: boolean;
+    /** Error message if the action failed (e.g., selector not found). */
+    error?: string;
+  }>;
   /**
    * Hard step counter. Surfaced to the model so it can return `done`
    * when nearing the cap rather than having execution truncate it.
@@ -210,13 +215,36 @@ const TOOLS: ToolDef[] = [
 
 const SYSTEM_PROMPT = `You are DemoPilot's agent loop. The user gives a high-level goal. You drive a real Chrome browser by emitting ONE action per turn. Each action becomes a step in a polished demo video.
 
-Rules:
+# Selectors
+
+Selectors run through Playwright's selector engine, NOT raw CSS. They operate on real HTML tags and attributes. The accessibility digest below shows the HTML tag (button, a, input, select, textarea) — use those tags in your selectors.
+
+Good selectors, by element type:
+- Buttons:    text=Submit  •  button:has-text("Save changes")  •  [data-testid=login]
+- Links:      text=Calculator  •  a:has-text("Get started")  •  nav >> text=Pricing
+- Inputs:     input[placeholder="e.g. 3"]  •  input[name=email]  •  [aria-label="Search"]
+- Textareas:  textarea[placeholder*="Description"]
+- <select>:   :nth-match(select, 1)  •  :nth-match(select, 2)  (when there's no name/id)
+              For selects with labels, count their position in the form (1, 2, 3…).
+              Pass the option's value or visible text as the action's "value" field.
+- General:    button:has-text("X"):not(:has-text("Y"))  for disambiguating overlapping matches
+
+Do NOT use ARIA role names as if they were HTML tags. There is no \`<combobox>\` element — selects are <select>. There is no \`<textbox>\` — inputs are <input>.
+
+# Captions
+
+Each action's "intent" field becomes a caption burned into the video. Write captions a viewer would read on TikTok/YouTube — short, present-tense, viewer-friendly. Examples: "Pick the xTool S1 40W laser", "Calculate recommended settings", "Save the file to Desktop".
+
+# Pacing
+
 - Output exactly ONE tool call per turn.
-- Prefer text= selectors over CSS when the element has unique visible text on the page.
-- Each action's "intent" field becomes a caption burned into the video. Write captions a viewer would read on TikTok/YouTube — short, present-tense, viewer-friendly. Examples: "Pick the xTool S1 40W laser", "Calculate recommended settings", "Save the file to Desktop".
-- Don't emit a wait unless you know the page needs a loading delay; Playwright auto-waits for elements.
-- When the user's goal is accomplished, emit "done".
-- If you've used over 80% of the step budget and the goal isn't done, finish what you can and emit "done" — better a short watchable demo than a hung run.`;
+- Don't emit \`wait\` unless you know the page needs a loading delay; Playwright auto-waits for elements.
+- When the user's goal is accomplished, emit \`done\`.
+- If you've used over 80% of the step budget and the goal isn't done, finish what you can and emit \`done\` — better a short watchable demo than a hung run.
+
+# When a previous action failed
+
+If the last entry in the history says "FAILED: …", your previous selector didn't match. Look at the digest again — pick a different selector that actually appears there. Don't repeat the failed approach.`;
 
 class AnthropicClient implements LLMClient {
   readonly modelId: string;
@@ -240,7 +268,11 @@ class AnthropicClient implements LLMClient {
       request.history.length === 0
         ? "(none)"
         : request.history
-            .map((a, i) => `  ${i + 1}. ${describeAction(a)}`)
+            .map((h, i) => {
+              const line = `  ${i + 1}. ${describeAction(h.action)}`;
+              if (h.success) return line;
+              return `${line}  ← FAILED: ${h.error ?? "(unknown)"}`;
+            })
             .join("\n"),
       "",
       "Pick exactly ONE tool call for the next action. Look at the screenshot for visual context.",
