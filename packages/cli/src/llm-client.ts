@@ -62,13 +62,47 @@ export interface LLMRequest {
 
 export interface LLMResponse {
   action: Action;
+  /** Cumulative usage *for this turn* (tool-loop iterations included). */
   usage: { inputTokens: number; outputTokens: number };
   modelId: string;
 }
 
+/**
+ * Persistent multi-turn conversation state. Owned by the orchestrator,
+ * reused across `nextAction` calls so the model sees its OWN prior
+ * reasoning + tool results — not just compressed action skeletons.
+ *
+ * The session grows turn by turn. Old turns (older than KEEP_TURNS)
+ * are dropped wholesale to keep the context window bounded; the action
+ * summary in each new user message preserves the high-level sequence
+ * across the trim line.
+ */
+export interface LLMSession {
+  /** Anthropic-format conversation. Mutated each turn by nextAction. */
+  messages: Anthropic.Messages.MessageParam[];
+  /** Cumulative input tokens across the whole session. */
+  totalInput: number;
+  /** Cumulative output tokens. */
+  totalOutput: number;
+  /** Whether this is turn 1 (used to embed the goal in the first user msg). */
+  turnsCompleted: number;
+}
+
+export function createLLMSession(): LLMSession {
+  return { messages: [], totalInput: 0, totalOutput: 0, turnsCompleted: 0 };
+}
+
 export interface LLMClient {
   readonly modelId: string;
-  nextAction(request: LLMRequest): Promise<LLMResponse>;
+  /**
+   * Run one agent turn against the LLM. Mutates `session.messages` —
+   * appends the new user message, runs the inner tool loop, appends
+   * the assistant's response. Returns the action the agent settled on.
+   *
+   * The session is REQUIRED — there's no stateless variant. If you
+   * want a fresh start, pass a new session from `createLLMSession()`.
+   */
+  nextAction(session: LLMSession, request: LLMRequest): Promise<LLMResponse>;
 }
 
 // ── Tool definitions ──────────────────────────────────────────────────────
@@ -410,70 +444,61 @@ class AnthropicClient implements LLMClient {
     this.modelId = opts.model ?? DEFAULT_MODEL;
   }
 
-  async nextAction(request: LLMRequest): Promise<LLMResponse> {
+  async nextAction(
+    session: LLMSession,
+    request: LLMRequest,
+  ): Promise<LLMResponse> {
+    // Build this turn's user message. The conversation history (assistant
+    // reasoning + previous tool results) is already in session.messages —
+    // we just append the new turn-opening prompt.
+    //
+    // First turn: include the goal verbatim. Subsequent turns: just step
+    // counter + URL + digest + recent action summary. The conversation
+    // already shows past actions, but a compact summary helps the model
+    // get oriented without re-reading 10 turns of nested tool calls.
+    const isFirstTurn = session.turnsCompleted === 0;
+    const recentHistory = compactHistory(request.history, 6);
     const userText = [
-      `Goal: ${request.goal}`,
-      `Current URL: ${request.pageUrl}`,
-      `Step ${request.stepIndex + 1} of ${request.maxSteps} (budget).`,
+      isFirstTurn ? `Goal: ${request.goal}` : null,
+      `Step ${request.stepIndex + 1} of ${request.maxSteps}.  URL: ${request.pageUrl}`,
       "",
       "Accessibility tree (interactive elements only):",
       request.accessibilityDigest,
+      recentHistory ? "" : null,
+      recentHistory ? "Recent actions:" : null,
+      recentHistory,
       "",
-      "Action history so far:",
-      request.history.length === 0
-        ? "(none)"
-        : request.history
-            .map((h, i) => {
-              const line = `  ${i + 1}. ${describeAction(h.action)}`;
-              if (h.success) return line;
-              return `${line}  ← FAILED: ${h.error ?? "(unknown)"}`;
-            })
-            .join("\n"),
-      "",
-      request.sourceRoot
-        ? `Source code is available at ${request.sourceRoot}. Use search_code / read_file when you need to verify selectors before committing.`
-        : "Pick exactly ONE tool call for the next action. Look at the screenshot for visual context.",
-    ].join("\n");
+      isFirstTurn && request.sourceRoot
+        ? `Source code is available at ${request.sourceRoot}. Use search_code / read_file when you need to verify selectors.`
+        : null,
+    ]
+      .filter((line): line is string => line !== null)
+      .join("\n");
+
+    session.messages.push({
+      role: "user",
+      content: [
+        {
+          type: "image",
+          source: {
+            type: "base64",
+            media_type: "image/png",
+            data: request.screenshotBase64,
+          },
+        },
+        { type: "text", text: userText },
+      ],
+    });
 
     // Tools available this turn: actions always, code tools only when
-    // sourceRoot is set. Mixing them in a single tool_choice="any" call
-    // lets the model pick code tools first (info-gathering) and then
-    // settle on an action — all within this single nextAction call.
-    const tools = request.sourceRoot
-      ? [...TOOLS, ...CODE_TOOLS]
-      : TOOLS;
+    // sourceRoot is set. Within the inner tool loop, code tools are
+    // dropped after the budget is exhausted to force a commit.
+    const tools = request.sourceRoot ? [...TOOLS, ...CODE_TOOLS] : TOOLS;
 
-    // Conversation state. Starts with the user's turn (image + digest +
-    // history). Each iteration: model returns a tool_use → if it's a
-    // code tool, we execute, append the result, and loop. If it's an
-    // action tool, we return.
-    const messages: Anthropic.Messages.MessageParam[] = [
-      {
-        role: "user",
-        content: [
-          {
-            type: "image",
-            source: {
-              type: "base64",
-              media_type: "image/png",
-              data: request.screenshotBase64,
-            },
-          },
-          { type: "text", text: userText },
-        ],
-      },
-    ];
-
-    let totalInput = 0;
-    let totalOutput = 0;
-    // Allow at most this many code-tool calls per agent turn before
-    // forcing the model to commit. Empirically, more than 2 lookups
-    // is rarely productive — the model starts re-searching the same
-    // patterns. 3 leaves a small buffer.
-    const MAX_CODE_LOOKUPS_PER_TURN = 3;
-    // Hard upper bound on the inner conversation length. The +1 lets
-    // the final iteration force a commit (with code tools dropped) if
-    // we hit MAX_CODE_LOOKUPS_PER_TURN.
+    const turnInputStart = session.totalInput;
+    const turnOutputStart = session.totalOutput;
+    // Allow at most this many code-tool calls per agent turn.
+    const MAX_CODE_LOOKUPS_PER_TURN = 2;
     const MAX_TOOL_ITERATIONS = MAX_CODE_LOOKUPS_PER_TURN + 1;
 
     for (let iter = 0; iter < MAX_TOOL_ITERATIONS; iter++) {
@@ -493,13 +518,13 @@ class AnthropicClient implements LLMClient {
           system: SYSTEM_PROMPT,
           tools: toolsThisCall as unknown as Anthropic.Messages.Tool[],
           tool_choice: { type: "any" },
-          messages,
+          messages: session.messages,
         });
       } catch (err) {
         throw mapAnthropicError(err);
       }
-      totalInput += response.usage.input_tokens;
-      totalOutput += response.usage.output_tokens;
+      session.totalInput += response.usage.input_tokens;
+      session.totalOutput += response.usage.output_tokens;
 
       const toolUses = response.content.filter(
         (block): block is Anthropic.Messages.ToolUseBlock =>
@@ -515,23 +540,30 @@ class AnthropicClient implements LLMClient {
         });
       }
 
-      // If any tool_use is a real action (or done), pick it as the
-      // turn's outcome. Code tools only matter when there's no action
-      // in the response.
+      // If any tool_use is a real action (or done), it's the turn's
+      // outcome. Append the assistant's response so the next turn
+      // sees its own reasoning, then return.
       const actionTool = toolUses.find((t) => !isCodeToolName(t.name));
       if (actionTool) {
+        session.messages.push({ role: "assistant", content: response.content });
+        // Trim old turns to keep the context window bounded for long demos.
+        trimSession(session);
+        session.turnsCompleted += 1;
         return {
           action: toolUseToAction(actionTool),
-          usage: { inputTokens: totalInput, outputTokens: totalOutput },
+          usage: {
+            inputTokens: session.totalInput - turnInputStart,
+            outputTokens: session.totalOutput - turnOutputStart,
+          },
           modelId: this.modelId,
         };
       }
 
-      // No action this round — all tools were code tools. Execute
-      // them, append results, loop. If this iteration exhausts the
-      // budget, append a nudge to the LAST result so the model sees
-      // it just before its next turn (where code tools won't exist).
-      messages.push({ role: "assistant", content: response.content });
+      // All tools were code tools. Execute, append results, loop. If
+      // this iteration exhausts the code budget, append a nudge to
+      // the last result so the model sees it before its next turn
+      // (where code tools won't exist).
+      session.messages.push({ role: "assistant", content: response.content });
       const willExhaustBudget = iter + 1 >= MAX_CODE_LOOKUPS_PER_TURN;
       const toolResults: Anthropic.Messages.ToolResultBlockParam[] = [];
       for (let i = 0; i < toolUses.length; i++) {
@@ -556,13 +588,12 @@ class AnthropicClient implements LLMClient {
           content: result,
         });
       }
-      messages.push({ role: "user", content: toolResults });
+      session.messages.push({ role: "user", content: toolResults });
     }
 
-    // This should be unreachable: the final iteration drops code tools,
-    // and tool_choice="any" forces the model to pick something from
-    // TOOLS (all of which are actions). If we somehow get here, the
-    // model returned no tool_use at all — surface that clearly.
+    // Unreachable: the final iteration drops code tools and
+    // tool_choice="any" forces a selection. If we hit this, model
+    // returned no tool_use blocks — surface that clearly.
     throw new DemoPilotError({
       code: "LLM_MALFORMED_RESPONSE",
       userMessage:
@@ -570,6 +601,65 @@ class AnthropicClient implements LLMClient {
         "removed. Retry once or check the goal phrasing.",
       retryHint: "manual",
     });
+  }
+}
+
+/**
+ * Compact action-history line for the user message header. Includes
+ * the LLM's own intent caption so it can recognize patterns it has
+ * already established (e.g. "I added a name tag last turn — adding
+ * another one is the same action"). Capped to last N entries plus
+ * any FAILED ones, since failures are critical context.
+ */
+function compactHistory(
+  history: ReadonlyArray<{ action: Action; success: boolean; error?: string }>,
+  keepLast: number,
+): string {
+  if (history.length === 0) return "";
+  // Always include failures regardless of position.
+  const recentSlice = history.slice(-keepLast);
+  const olderFailures = history
+    .slice(0, Math.max(0, history.length - keepLast))
+    .filter((h) => !h.success);
+  const visible = [...olderFailures, ...recentSlice];
+  if (visible.length === 0) return "";
+  return visible
+    .map((h) => {
+      const intent = h.action.intent ? ` — "${h.action.intent}"` : "";
+      const desc = describeAction(h.action) + intent;
+      return h.success
+        ? `  • ${desc}`
+        : `  ✗ ${desc}  [FAILED: ${h.error ?? "unknown"}]`;
+    })
+    .join("\n");
+}
+
+/**
+ * Drop old turns from the session to keep context bounded. A "turn" is
+ * the segment from one image-bearing user message up to (but not
+ * including) the next. We always keep the most recent N turns intact;
+ * older turns get dropped wholesale (entire user-assistant cycles).
+ *
+ * Tool-use IDs are unique per LLM call, so we never have orphan
+ * references after a wholesale-drop.
+ */
+const KEEP_TURNS = 5;
+
+function trimSession(session: LLMSession): void {
+  const messages = session.messages;
+  // Find indices of user messages with image content (= turn starts).
+  const turnStarts: number[] = [];
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i]!;
+    if (m.role !== "user" || !Array.isArray(m.content)) continue;
+    if (m.content.some((b) => (b as { type: string }).type === "image")) {
+      turnStarts.push(i);
+    }
+  }
+  if (turnStarts.length <= KEEP_TURNS) return;
+  const cutoff = turnStarts[turnStarts.length - KEEP_TURNS]!;
+  if (cutoff > 0) {
+    session.messages = messages.slice(cutoff);
   }
 }
 

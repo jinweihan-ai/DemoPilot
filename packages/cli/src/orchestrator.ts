@@ -24,7 +24,7 @@ import { costUsd, DemoPilotError, Errors } from "demopilot-shared";
 import { chromium, type BrowserContext, type Page } from "playwright";
 import { createCinematographer } from "./cinematographer.js";
 import { encodeVideo } from "./ffmpeg-pipeline.js";
-import { pickClient } from "./llm-client.js";
+import { createLLMSession, pickClient } from "./llm-client.js";
 
 export interface RunRequest {
   /**
@@ -562,6 +562,10 @@ export async function recordScript(
   request: RecordRequest,
 ): Promise<RecordResult> {
   const llmClient = pickClient(process.env);
+  // Persistent multi-turn session — the model sees its own prior
+  // reasoning + previous tool results across turns, instead of getting
+  // a fresh stateless prompt each step.
+  const session = createLLMSession();
   const profileDir = request.profileDir ?? DEFAULT_PROFILE_DIR;
   const maxSteps = request.maxSteps ?? 30;
   const startedAt = Date.now();
@@ -636,7 +640,7 @@ export async function recordScript(
       const screenshotBase64 = screenshotBuf.toString("base64");
       const a11yDigest = await captureAccessibilityDigest(page);
 
-      const response = await llmClient.nextAction({
+      const response = await llmClient.nextAction(session, {
         goal: request.goal,
         pageUrl: page.url(),
         screenshotBase64,
