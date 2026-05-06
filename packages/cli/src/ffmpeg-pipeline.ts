@@ -64,15 +64,23 @@ export interface EncodeResult {
 }
 
 /**
- * Escape a caption string for ffmpeg drawtext. Special chars:
- *   `\\` (escape itself), `:` (filter separator), `'` (quote), `%` (variable).
+ * Escape a caption string for ffmpeg drawtext. We pass filter args
+ * directly to spawn() (no shell), so we only need filter-level escapes
+ * — a single `\` before each special char. Doubling produces literal
+ * backslashes in the rendered text, or worse, breaks the parser and
+ * silently drops everything before the colon (manifests as "Material:
+ * Basswood" rendering as just "Basswood").
+ *
+ * Special chars per ffmpeg drawtext docs:
+ *   `\` (escape itself, must be doubled), `:` (option separator),
+ *   `'` (string delimiter), `%` (parameter expansion).
  */
 export function escapeDrawText(caption: string): string {
   return caption
-    .replace(/\\/g, "\\\\\\\\")
-    .replace(/'/g, "\\\\'")
-    .replace(/:/g, "\\\\:")
-    .replace(/%/g, "\\\\%");
+    .replace(/\\/g, "\\\\")
+    .replace(/'/g, "\\'")
+    .replace(/:/g, "\\:")
+    .replace(/%/g, "\\%");
 }
 
 /**
@@ -164,9 +172,14 @@ export async function encodeVideo(req: EncodeRequest): Promise<EncodeResult> {
   const canvas = FORMAT_CANVAS[req.format];
   const fontSize =
     req.fontSize ??
-    (req.format === "tiktok" ? 44 : 28); // 9:16 video viewed on phones; bigger text
-  const yFromBottom =
-    req.format === "tiktok" ? 220 : 56; // clear TikTok UI-safe area
+    (req.format === "tiktok" ? 52 : 28); // 9:16 viewed on phones — bigger text
+  // Caption position from bottom of canvas:
+  //   youtube: 56px lower-third inside the 1280×720 video itself.
+  //   tiktok:  300px places the caption near the middle of the bottom
+  //            letterbox bar when a 1280×720 recording is fit into
+  //            1080×1920 (bottom bar spans y≈1264..1920, center ≈1592).
+  //            This also clears the bottom ~250px TikTok UI-safe area.
+  const yFromBottom = req.format === "tiktok" ? 300 : 56;
   const trimStartMs = Math.max(0, req.trimStartMs ?? 0);
 
   // Probe webm duration upfront so we can:

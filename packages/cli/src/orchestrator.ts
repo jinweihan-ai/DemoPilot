@@ -86,9 +86,14 @@ export interface RunResult {
 
 const DEFAULT_PROFILE_DIR = join(homedir(), ".demopilot", "profile");
 
+// Recording viewport per format. We always record at desktop size so the
+// demo shows the page's actual desktop layout (complete content, real UX
+// — not the responsive-mobile squish). The tiktok 9:16 framing happens
+// in post via ffmpeg letterbox, NOT by forcing the browser into a tiny
+// portrait viewport that breaks the page's layout.
 const VIEWPORT_BY_FORMAT = {
   youtube: { width: 1280, height: 720 },
-  tiktok: { width: 405, height: 720 },
+  tiktok: { width: 1280, height: 720 },
 } as const;
 
 /**
