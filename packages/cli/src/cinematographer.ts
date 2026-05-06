@@ -81,6 +81,12 @@ export interface Cinematographer {
    * land on disk.
    */
   showDownload(page: Page, filename: string): Promise<void>;
+  /**
+   * Flash the faux upload notification (mirror of showDownload). Called
+   * by the cinematographer's own performUpload after setInputFiles
+   * commits, so the viewer sees the file appearing on the page.
+   */
+  showUpload(page: Page, filename: string): Promise<void>;
 }
 
 /**
@@ -326,8 +332,11 @@ function buildCursorInjectorScript(config: Required<CinematographerConfig>): str
       </div>
 
       <div class="download-bar">
-        <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+        <svg class="icon arrow-down" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
           <path d="M8 2 V11 M4 8 L8 12 L12 8 M3 13 H13"/>
+        </svg>
+        <svg class="icon arrow-up" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" style="display:none">
+          <path d="M8 14 V5 M4 8 L8 4 L12 8 M3 3 H13"/>
         </svg>
         <span class="filename"></span>
         <span class="label">Downloaded</span>
@@ -347,6 +356,9 @@ function buildCursorInjectorScript(config: Required<CinematographerConfig>): str
     const urlText = root.querySelector(".urltext");
     const downloadBar = root.querySelector(".download-bar");
     const downloadFilename = root.querySelector(".download-bar .filename");
+    const downloadLabel = root.querySelector(".download-bar .label");
+    const arrowDown = root.querySelector(".download-bar .arrow-down");
+    const arrowUp = root.querySelector(".download-bar .arrow-up");
 
     // === Cursor position state, persisted across same-origin navigations ===
     let currentX, currentY;
@@ -460,6 +472,21 @@ function buildCursorInjectorScript(config: Required<CinematographerConfig>): str
       },
       showDownload(filename) {
         if (downloadFilename) downloadFilename.textContent = filename;
+        if (downloadLabel) downloadLabel.textContent = "Downloaded";
+        if (arrowDown) arrowDown.style.display = "";
+        if (arrowUp) arrowUp.style.display = "none";
+        if (downloadBar) {
+          downloadBar.classList.add("show");
+          setTimeout(function () {
+            if (downloadBar) downloadBar.classList.remove("show");
+          }, 4000);
+        }
+      },
+      showUpload(filename) {
+        if (downloadFilename) downloadFilename.textContent = filename;
+        if (downloadLabel) downloadLabel.textContent = "Uploaded";
+        if (arrowDown) arrowDown.style.display = "none";
+        if (arrowUp) arrowUp.style.display = "";
         if (downloadBar) {
           downloadBar.classList.add("show");
           setTimeout(function () {
@@ -617,6 +644,9 @@ class CinematographerImpl implements Cinematographer {
           break;
         case "key":
           await this.performKey(page, action.key, action.selector);
+          break;
+        case "upload":
+          await this.performUpload(page, action.selector, action.path);
           break;
         case "done":
           // No-op; signals end of demo.
@@ -930,6 +960,178 @@ class CinematographerImpl implements Cinematographer {
         w.__demopilotCursor?.showDownload(name);
       }, filename)
       .catch(() => {});
+  }
+
+  /**
+   * Flash the faux upload notification (mirror of showDownload). The
+   * cinematographer calls this from performUpload right after the file
+   * commits via setInputFiles.
+   */
+  async showUpload(page: Page, filename: string): Promise<void> {
+    await page
+      .evaluate((name) => {
+        const w = globalThis as unknown as {
+          __demopilotCursor?: { showUpload(name: string): void };
+        };
+        w.__demopilotCursor?.showUpload(name);
+      }, filename)
+      .catch(() => {});
+  }
+
+  /**
+   * Upload a file via Playwright's setInputFiles, bypassing the native
+   * OS file picker entirely. The cursor animates to the visible click
+   * target the user provided (drop zone, "Choose file" button, etc.),
+   * a click ripple plays, then the file commits and a faux "Uploaded
+   * filename" toast flashes at the bottom-left.
+   */
+  private async performUpload(
+    page: Page,
+    selector: string,
+    filePath: string,
+  ): Promise<void> {
+    // Resolve the selector. The user-provided element is what we animate
+    // the cursor to. The actual file input may be the same element, a
+    // descendant, or sometimes a sibling — we try in that order.
+    const userLocator = page.locator(selector).first();
+    await userLocator
+      .waitFor({
+        state: "attached",
+        timeout: this.config.selectorTimeoutMs,
+      })
+      .catch(() => {
+        throw Errors.selectorNotFound(selector, this.timeline.length);
+      });
+
+    // Decide the file input locator.
+    const isFileInput = await userLocator
+      .evaluate(
+        (el) =>
+          el instanceof HTMLInputElement && el.type.toLowerCase() === "file",
+      )
+      .catch(() => false);
+
+    let inputLocator;
+    if (isFileInput) {
+      inputLocator = userLocator;
+    } else {
+      // Look for descendant input[type=file] first.
+      const descendant = userLocator.locator('input[type="file"]').first();
+      const hasDescendant = (await descendant.count()) > 0;
+      if (hasDescendant) {
+        inputLocator = descendant;
+      } else {
+        // Fallback: find a file input anywhere on the page.
+        inputLocator = page.locator('input[type="file"]').first();
+        const exists = (await inputLocator.count()) > 0;
+        if (!exists) {
+          throw Errors.selectorNotFound(
+            "input[type=\"file\"] near " + selector,
+            this.timeline.length,
+          );
+        }
+      }
+    }
+
+    // Pick a visible cursor anchor. If the user's selector resolves to
+    // a hidden element (common: <input type=file class=hidden>), walk up
+    // to find a visible ancestor.
+    const userVisible = await userLocator
+      .evaluate((el) => {
+        const r = (el as HTMLElement).getBoundingClientRect();
+        const cs = getComputedStyle(el as HTMLElement);
+        return (
+          r.width > 0 &&
+          r.height > 0 &&
+          cs.display !== "none" &&
+          cs.visibility !== "hidden"
+        );
+      })
+      .catch(() => false);
+
+    let cursorAnchor;
+    if (userVisible) {
+      cursorAnchor = userLocator;
+    } else {
+      // Walk up to the closest visible ancestor.
+      cursorAnchor = userLocator
+        .locator(
+          'xpath=ancestor::*[self::label or self::button or self::div][1]',
+        )
+        .first();
+      const found = (await cursorAnchor.count()) > 0;
+      if (!found) cursorAnchor = userLocator.locator("xpath=..").first();
+    }
+
+    // Re-derive a selector for cursorAnchor that locateAndAnimateTo can
+    // re-resolve. Easiest: use a one-shot synthesized locator by passing
+    // a new internal call path. Inline the animation here so we don't
+    // need to round-trip through string selectors.
+    const anchorBox = await cursorAnchor.boundingBox().catch(() => null);
+    if (anchorBox) {
+      const viewport = page.viewportSize() ?? { width: 1280, height: 720 };
+      const cy = anchorBox.y + anchorBox.height / 2;
+      const inMiddle =
+        cy >= viewport.height * 0.2 && cy <= viewport.height * 0.8;
+      if (!inMiddle) {
+        await cursorAnchor
+          .evaluate((el) =>
+            (el as HTMLElement).scrollIntoView({
+              block: "center",
+              behavior: "smooth",
+            }),
+          )
+          .catch(() => {});
+        await page.waitForTimeout(500);
+      }
+      const refreshedBox =
+        (await cursorAnchor.boundingBox().catch(() => null)) ?? anchorBox;
+      const targetX = Math.round(refreshedBox.x + refreshedBox.width / 2);
+      const targetY = Math.round(refreshedBox.y + refreshedBox.height / 2);
+
+      await page.evaluate(
+        ({ x, y, ms }) => {
+          const w = globalThis as unknown as {
+            __demopilotCursor: {
+              animateTo(x: number, y: number, ms: number): void;
+            };
+          };
+          w.__demopilotCursor.animateTo(x, y, ms);
+        },
+        { x: targetX, y: targetY, ms: this.config.cursorAnimationMs },
+      );
+      await page.waitForTimeout(
+        this.config.cursorAnimationMs + this.config.dwellMs,
+      );
+
+      // Click ripple at the upload target.
+      await page.evaluate(
+        ({ x, y }) => {
+          const w = globalThis as unknown as {
+            __demopilotCursor: { ripple(x: number, y: number): void };
+          };
+          w.__demopilotCursor.ripple(x, y);
+        },
+        { x: targetX, y: targetY },
+      );
+    }
+
+    // Beat: brief pause after the visual click so it registers as a
+    // discrete "click" before the upload fires.
+    await page.waitForTimeout(220);
+
+    // Commit the file via Playwright. No native picker is opened —
+    // setInputFiles directly assigns the file to the input and fires
+    // the change event the page is listening for.
+    await inputLocator.setInputFiles(filePath);
+
+    // Show the upload toast at the bottom-left.
+    const filename = filePath.split("/").pop() ?? filePath;
+    await this.showUpload(page, filename);
+
+    // Post-action pause so the page has time to react to the change
+    // event (parse the SVG, render it, surface text elements, etc).
+    await page.waitForTimeout(this.config.postActionMs);
   }
 }
 

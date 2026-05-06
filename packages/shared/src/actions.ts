@@ -16,6 +16,7 @@ export type ActionType =
   | "wait"
   | "select"
   | "key"
+  | "upload"
   | "done";
 
 interface ActionBase {
@@ -71,6 +72,19 @@ export interface KeyAction extends ActionBase {
   selector?: string;
 }
 
+export interface UploadAction extends ActionBase {
+  action: "upload";
+  /**
+   * Selector for the visible click target — the drop zone or "Choose
+   * file" button the user would click. The cursor animates here and
+   * the click ripple plays. The actual file input may be a hidden
+   * descendant; the orchestrator finds it automatically.
+   */
+  selector: string;
+  /** Absolute path to the local file to upload. */
+  path: string;
+}
+
 /** Emitted by the LLM when it decides the demo is complete. */
 export interface DoneAction extends ActionBase {
   action: "done";
@@ -85,6 +99,7 @@ export type Action =
   | WaitAction
   | SelectAction
   | KeyAction
+  | UploadAction
   | DoneAction;
 
 /**

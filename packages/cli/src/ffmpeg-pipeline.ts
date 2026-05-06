@@ -75,6 +75,10 @@ function captionFor(timing: ActionTiming): string {
       return `Select ${truncate(a.value, 30)}`;
     case "key":
       return `Press ${a.key}`;
+    case "upload": {
+      const filename = a.path.split("/").pop() ?? a.path;
+      return `Upload ${truncate(filename, 32)}`;
+    }
     case "done":
       return "";
   }

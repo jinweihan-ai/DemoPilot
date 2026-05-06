@@ -200,6 +200,27 @@ const TOOLS: ToolDef[] = [
     },
   },
   {
+    name: "upload",
+    description:
+      "Upload a local file via a file input or drop zone. Bypasses the OS file picker entirely (Playwright sets the input directly). Use when the user's goal mentions a specific file on disk to upload.",
+    input_schema: {
+      type: "object",
+      properties: {
+        selector: {
+          type: "string",
+          description:
+            "Selector for the visible click target — drop zone or 'Choose file' button. The actual file input may be a hidden descendant; the orchestrator finds it automatically.",
+        },
+        path: {
+          type: "string",
+          description: "Absolute path to the local file to upload.",
+        },
+        intent: SHARED_INTENT,
+      },
+      required: ["selector", "path", "intent"],
+    },
+  },
+  {
     name: "done",
     description:
       "Signal that the demo is complete. The orchestrator stops the agent loop and finalizes the video.",
@@ -383,6 +404,13 @@ function toolUseToAction(toolUse: Anthropic.Messages.ToolUseBlock): Action {
         intent,
       };
     }
+    case "upload":
+      return {
+        action: "upload",
+        selector: required(input, "selector"),
+        path: required(input, "path"),
+        intent,
+      };
     case "done":
       return { action: "done", intent };
     default:
@@ -425,6 +453,8 @@ function describeAction(a: Action): string {
       return `wait ${a.ms}ms`;
     case "key":
       return `press ${a.key}`;
+    case "upload":
+      return `upload ${a.path} via ${a.selector}`;
     case "done":
       return "done";
   }

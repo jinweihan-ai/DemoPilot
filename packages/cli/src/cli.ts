@@ -161,6 +161,8 @@ function describeAction(action: import("demopilot-shared").Action): string {
       return `select ${action.value} in ${action.selector}`;
     case "key":
       return `press ${action.key}`;
+    case "upload":
+      return `upload ${action.path} via ${action.selector}`;
     case "done":
       return "done";
   }
