@@ -43,6 +43,11 @@ export interface CinematographerConfig {
    * commits. This is the "saw it click" beat.
    */
   dropdownPickMs?: number;
+  /**
+   * ms the faux file picker stays open after appearing, before the
+   * cursor starts moving to the target file row.
+   */
+  filePickerOpenMs?: number;
 }
 
 const DEFAULTS: Required<CinematographerConfig> = {
@@ -62,6 +67,10 @@ const DEFAULTS: Required<CinematographerConfig> = {
   // Cursor pauses on the highlighted option for ~600ms before the
   // dropdown closes and the value commits.
   dropdownPickMs: 600,
+  // File picker stays open ~600ms after appearing before the cursor
+  // starts moving to the target file. Long enough that the picker
+  // visibly "lands" first.
+  filePickerOpenMs: 600,
 };
 
 export interface Cinematographer {
@@ -279,6 +288,169 @@ function buildCursorInjectorScript(config: Required<CinematographerConfig>): str
           padding: 4px 14px;
           color: #B0B5BD;
           font-size: 11px;
+        }
+
+        /* === Faux macOS file picker === */
+        .filepicker-backdrop {
+          position: fixed;
+          inset: 0;
+          background: rgba(0, 0, 0, 0.18);
+          z-index: 2147483640;
+          opacity: 0;
+          transition: opacity 200ms ease-out;
+          pointer-events: none;
+        }
+        .filepicker-backdrop.show { opacity: 1; }
+        .filepicker {
+          position: fixed;
+          left: 50%;
+          top: 50%;
+          transform: translate(-50%, -50%) scale(0.96);
+          width: 560px;
+          height: 380px;
+          background: #ECECEC;
+          border-radius: 10px;
+          box-shadow: 0 24px 60px rgba(0, 0, 0, 0.35);
+          font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
+          font-size: 13px;
+          color: #1F1F1F;
+          z-index: 2147483641;
+          display: flex;
+          flex-direction: column;
+          opacity: 0;
+          transition: opacity 200ms ease-out, transform 200ms cubic-bezier(0.2, 0.7, 0.3, 1.2);
+          overflow: hidden;
+        }
+        .filepicker.show {
+          opacity: 1;
+          transform: translate(-50%, -50%) scale(1);
+        }
+        .filepicker-titlebar {
+          height: 32px;
+          background: linear-gradient(180deg, #E8E8E8 0%, #DCDCDC 100%);
+          border-bottom: 1px solid #B0B5BD;
+          display: flex;
+          align-items: center;
+          padding: 0 14px;
+          gap: 8px;
+        }
+        .filepicker-titlebar .traffic { display: flex; gap: 6px; }
+        .filepicker-titlebar .dot { width: 11px; height: 11px; border-radius: 50%; }
+        .filepicker-titlebar .dot.red { background: #FF5F56; border: 0.5px solid #E0443E; }
+        .filepicker-titlebar .dot.yellow { background: #FFBD2E; border: 0.5px solid #DEA123; }
+        .filepicker-titlebar .dot.green { background: #27C93F; border: 0.5px solid #1AAB29; }
+        .filepicker-titlebar .title {
+          flex: 1;
+          text-align: center;
+          font-size: 12px;
+          font-weight: 600;
+          color: #4D4D4D;
+          letter-spacing: -0.01em;
+        }
+        .filepicker-body {
+          flex: 1;
+          display: flex;
+          background: #F5F5F5;
+          overflow: hidden;
+        }
+        .filepicker-sidebar {
+          width: 160px;
+          border-right: 1px solid #C8CCD1;
+          background: #ECECEC;
+          padding: 10px 6px;
+        }
+        .filepicker-sidebar .sb-section {
+          font-size: 10px;
+          font-weight: 700;
+          color: #8A8A8A;
+          letter-spacing: 0.04em;
+          text-transform: uppercase;
+          padding: 6px 8px 4px;
+        }
+        .filepicker-sidebar .sb-item {
+          display: flex;
+          align-items: center;
+          gap: 8px;
+          padding: 5px 8px;
+          border-radius: 5px;
+          color: #1F1F1F;
+        }
+        .filepicker-sidebar .sb-item.active {
+          background: #B5C9E8;
+          color: #1F1F1F;
+        }
+        .filepicker-sidebar .sb-item svg {
+          width: 14px;
+          height: 14px;
+          flex: 0 0 14px;
+          color: #5F6368;
+        }
+        .filepicker-sidebar .sb-item.active svg { color: #1F1F1F; }
+        .filepicker-list {
+          flex: 1;
+          overflow: hidden;
+          padding: 4px 0;
+        }
+        .filepicker-list .row {
+          display: flex;
+          align-items: center;
+          gap: 10px;
+          padding: 6px 14px;
+          color: #1F1F1F;
+          line-height: 18px;
+        }
+        .filepicker-list .row.highlight {
+          background: #1A73E8;
+          color: #FFFFFF;
+        }
+        .filepicker-list .row .icon {
+          width: 18px;
+          height: 18px;
+          flex: 0 0 18px;
+          color: #5F6368;
+        }
+        .filepicker-list .row.highlight .icon { color: #FFFFFF; }
+        .filepicker-list .row .name {
+          flex: 1;
+          overflow: hidden;
+          white-space: nowrap;
+          text-overflow: ellipsis;
+        }
+        .filepicker-list .row .meta {
+          color: #8A8A8A;
+          font-size: 11px;
+        }
+        .filepicker-list .row.highlight .meta { color: rgba(255,255,255,0.85); }
+        .filepicker-footer {
+          display: flex;
+          align-items: center;
+          justify-content: flex-end;
+          gap: 8px;
+          padding: 10px 14px;
+          background: #ECECEC;
+          border-top: 1px solid #C8CCD1;
+        }
+        .filepicker-footer .btn {
+          height: 26px;
+          padding: 0 16px;
+          border-radius: 5px;
+          border: 1px solid #B0B5BD;
+          background: linear-gradient(180deg, #FFFFFF 0%, #F2F2F2 100%);
+          color: #1F1F1F;
+          font-size: 12px;
+          font-weight: 500;
+          cursor: default;
+        }
+        .filepicker-footer .btn.primary {
+          background: linear-gradient(180deg, #4A90E8 0%, #1A73E8 100%);
+          border-color: #1561C7;
+          color: #FFFFFF;
+          font-weight: 600;
+        }
+        .filepicker-footer .btn.primary.disabled {
+          background: linear-gradient(180deg, #C5D7F1 0%, #A8C2EE 100%);
+          border-color: #A8C2EE;
+          color: rgba(255, 255, 255, 0.85);
         }
 
         /* === Cursor === */
@@ -577,6 +749,134 @@ function buildCursorInjectorScript(config: Required<CinematographerConfig>): str
             window.__demopilotDropdown = null;
           }
         }, 160);
+      },
+
+      // Render a faux macOS file picker. Returns viewport coordinates of:
+      //   - filePos: the highlighted file row's center
+      //   - openPos: the "Open" button's center
+      // Plus the elements themselves for state-flip later (highlight on
+      // file click, enable Open button).
+      showFilePicker(opts) {
+        if (window.__demopilotFilePicker) {
+          window.__demopilotFilePicker.backdrop.remove();
+          window.__demopilotFilePicker.dialog.remove();
+        }
+
+        const folder = opts.folder || "Documents";
+        const filename = opts.filename;
+        const filenames = (opts.decoys && opts.decoys.length > 0)
+          ? opts.decoys.slice()
+          : ["report.pdf", "notes.md", "screenshot.png", "ideas.txt"];
+        // Insert the target filename in a non-edge position.
+        const insertAt = Math.min(2, filenames.length);
+        filenames.splice(insertAt, 0, filename);
+
+        const SIDEBAR_ITEMS = [
+          { name: "Recents", icon: "M8 1 V8 L11 11 M8 1 a7 7 0 1 1 -7 7 a7 7 0 0 1 7 -7" },
+          { name: "Documents", icon: "M3 1 H10 L13 4 V14 H3 Z M10 1 V4 H13" },
+          { name: "Desktop", icon: "M1 2 H15 V11 H1 Z M5 14 H11" },
+          { name: "Downloads", icon: "M8 2 V11 M4 8 L8 12 L12 8 M3 14 H13" },
+          { name: "Applications", icon: "M2 2 H6 V6 H2 Z M9 2 H13 V6 H9 Z M2 9 H6 V13 H2 Z M9 9 H13 V13 H9 Z" },
+        ];
+
+        const FILE_ICON_SVG = '<svg viewBox="0 0 18 22" fill="none" stroke="currentColor" stroke-width="1.2"><path d="M2 2 H11 L16 7 V20 H2 Z M11 2 V7 H16"/></svg>';
+
+        const backdrop = document.createElement("div");
+        backdrop.className = "filepicker-backdrop";
+
+        const dialog = document.createElement("div");
+        dialog.className = "filepicker";
+        dialog.innerHTML = \`
+          <div class="filepicker-titlebar">
+            <div class="traffic">
+              <div class="dot red"></div>
+              <div class="dot yellow"></div>
+              <div class="dot green"></div>
+            </div>
+            <div class="title">Choose File</div>
+            <div style="width:42px"></div>
+          </div>
+          <div class="filepicker-body">
+            <div class="filepicker-sidebar">
+              <div class="sb-section">Favorites</div>
+              \${SIDEBAR_ITEMS.map(function (it) {
+                return '<div class="sb-item' + (it.name === folder ? ' active' : '') + '">' +
+                  '<svg viewBox="0 0 16 16">' +
+                  '<path d="' + it.icon + '" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" stroke-linecap="round"/>' +
+                  '</svg>' +
+                  '<span>' + it.name + '</span>' +
+                  '</div>';
+              }).join("")}
+            </div>
+            <div class="filepicker-list">
+              \${filenames.map(function (n) {
+                const isTarget = n === filename;
+                return '<div class="row' + (isTarget ? ' target' : '') + '">' +
+                  '<div class="icon">' + FILE_ICON_SVG + '</div>' +
+                  '<div class="name">' + n + '</div>' +
+                  '<div class="meta">' + (isTarget ? "Today" : ["Yesterday", "Last week", "Last month", "Apr 7"][Math.floor(Math.random() * 4)]) + '</div>' +
+                  '</div>';
+              }).join("")}
+            </div>
+          </div>
+          <div class="filepicker-footer">
+            <button class="btn cancel">Cancel</button>
+            <button class="btn primary disabled open">Open</button>
+          </div>
+        \`;
+
+        root.appendChild(backdrop);
+        root.appendChild(dialog);
+
+        // Force layout, then transition.
+        // eslint-disable-next-line no-unused-expressions
+        dialog.offsetHeight;
+        backdrop.classList.add("show");
+        dialog.classList.add("show");
+
+        const targetRow = dialog.querySelector(".row.target");
+        const openBtn = dialog.querySelector(".btn.open");
+
+        window.__demopilotFilePicker = {
+          backdrop: backdrop,
+          dialog: dialog,
+          targetRow: targetRow,
+          openBtn: openBtn,
+        };
+
+        const targetRect = targetRow.getBoundingClientRect();
+        const openRect = openBtn.getBoundingClientRect();
+        return {
+          filePos: {
+            x: Math.round(targetRect.left + targetRect.width / 2),
+            y: Math.round(targetRect.top + targetRect.height / 2),
+          },
+          openPos: {
+            x: Math.round(openRect.left + openRect.width / 2),
+            y: Math.round(openRect.top + openRect.height / 2),
+          },
+        };
+      },
+      // Switch the picker to "file selected" state: highlight the row,
+      // un-disable the Open button. Visual state only.
+      filePickerSelectFile() {
+        const fp = window.__demopilotFilePicker;
+        if (!fp) return;
+        fp.targetRow.classList.add("highlight");
+        fp.openBtn.classList.remove("disabled");
+      },
+      hideFilePicker() {
+        const fp = window.__demopilotFilePicker;
+        if (!fp) return;
+        fp.dialog.classList.remove("show");
+        fp.backdrop.classList.remove("show");
+        setTimeout(function () {
+          if (fp.dialog && fp.dialog.parentNode) fp.dialog.remove();
+          if (fp.backdrop && fp.backdrop.parentNode) fp.backdrop.remove();
+          if (window.__demopilotFilePicker === fp) {
+            window.__demopilotFilePicker = null;
+          }
+        }, 220);
       },
     };
   }
@@ -1116,21 +1416,144 @@ class CinematographerImpl implements Cinematographer {
       );
     }
 
-    // Beat: brief pause after the visual click so it registers as a
-    // discrete "click" before the upload fires.
+    // Beat: brief pause after the click ripple so the viewer reads the
+    // click before the file picker animates in.
     await page.waitForTimeout(220);
 
-    // Commit the file via Playwright. No native picker is opened —
-    // setInputFiles directly assigns the file to the input and fires
-    // the change event the page is listening for.
+    // === Faux macOS file picker ===
+    //
+    // The native OS file dialog is invisible to Playwright's recordVideo
+    // and uncontrollable from JS — it's an OS-level window, not part of
+    // the browser. Instead we render a faux macOS file picker in the
+    // shadow DOM and animate the cursor through it. setInputFiles fires
+    // AFTER the picker dismisses, so the page sees a normal change event.
+    //
+    // Path → folder + filename:
+    const lastSlash = filePath.lastIndexOf("/");
+    const filename = lastSlash >= 0 ? filePath.slice(lastSlash + 1) : filePath;
+    const parentPath = lastSlash >= 0 ? filePath.slice(0, lastSlash) : "";
+    // Best-effort folder-name detection for the sidebar highlight.
+    let folder = "Documents";
+    if (parentPath.endsWith("/Desktop")) folder = "Desktop";
+    else if (parentPath.endsWith("/Downloads")) folder = "Downloads";
+    else if (parentPath.endsWith("/Documents")) folder = "Documents";
+    else if (parentPath.includes("/Applications")) folder = "Applications";
+
+    // Decoy filenames so the picker looks lived-in — not just one row.
+    const DECOYS = [
+      "report.pdf",
+      "design-notes.md",
+      "screenshot.png",
+      "project-brief.docx",
+    ];
+
+    const positions = (await page.evaluate(
+      ({ filename, folder, decoys }) => {
+        const w = globalThis as unknown as {
+          __demopilotCursor: {
+            showFilePicker(opts: {
+              filename: string;
+              folder: string;
+              decoys: string[];
+            }): { filePos: { x: number; y: number }; openPos: { x: number; y: number } };
+          };
+        };
+        return w.__demopilotCursor.showFilePicker({ filename, folder, decoys });
+      },
+      { filename, folder, decoys: DECOYS },
+    )) as {
+      filePos: { x: number; y: number };
+      openPos: { x: number; y: number };
+    };
+
+    // Beat 1: picker is open, hold so it visibly "lands" before the
+    // cursor starts traveling.
+    await page.waitForTimeout(this.config.filePickerOpenMs);
+
+    // Beat 2: cursor travels to the target file row.
+    await page.evaluate(
+      ({ x, y, ms }) => {
+        const w = globalThis as unknown as {
+          __demopilotCursor: { animateTo(x: number, y: number, ms: number): void };
+        };
+        w.__demopilotCursor.animateTo(x, y, ms);
+      },
+      {
+        x: positions.filePos.x,
+        y: positions.filePos.y,
+        ms: this.config.cursorAnimationMs,
+      },
+    );
+    await page.waitForTimeout(this.config.cursorAnimationMs);
+
+    // Click ripple on the file row.
+    await page.evaluate(
+      ({ x, y }) => {
+        const w = globalThis as unknown as {
+          __demopilotCursor: {
+            ripple(x: number, y: number): void;
+            filePickerSelectFile(): void;
+          };
+        };
+        w.__demopilotCursor.ripple(x, y);
+        // Flip the picker's state: row highlights, Open enables.
+        w.__demopilotCursor.filePickerSelectFile();
+      },
+      { x: positions.filePos.x, y: positions.filePos.y },
+    );
+
+    // Beat 3: linger on the selected file so the highlight registers.
+    await page.waitForTimeout(450);
+
+    // Beat 4: cursor travels to the Open button.
+    await page.evaluate(
+      ({ x, y, ms }) => {
+        const w = globalThis as unknown as {
+          __demopilotCursor: { animateTo(x: number, y: number, ms: number): void };
+        };
+        w.__demopilotCursor.animateTo(x, y, ms);
+      },
+      {
+        x: positions.openPos.x,
+        y: positions.openPos.y,
+        ms: this.config.cursorAnimationMs,
+      },
+    );
+    await page.waitForTimeout(this.config.cursorAnimationMs);
+
+    // Click ripple on the Open button.
+    await page.evaluate(
+      ({ x, y }) => {
+        const w = globalThis as unknown as {
+          __demopilotCursor: { ripple(x: number, y: number): void };
+        };
+        w.__demopilotCursor.ripple(x, y);
+      },
+      { x: positions.openPos.x, y: positions.openPos.y },
+    );
+
+    // Brief beat before the picker dismisses.
+    await page.waitForTimeout(280);
+
+    // Hide the picker.
+    await page.evaluate(() => {
+      const w = globalThis as unknown as {
+        __demopilotCursor: { hideFilePicker(): void };
+      };
+      w.__demopilotCursor.hideFilePicker();
+    });
+
+    // Wait for the dismissal transition (220ms in CSS) before the file
+    // commits — keeps the visual order intact.
+    await page.waitForTimeout(260);
+
+    // === Now actually commit the file ===
     await inputLocator.setInputFiles(filePath);
 
-    // Show the upload toast at the bottom-left.
-    const filename = filePath.split("/").pop() ?? filePath;
+    // Show the bottom-left upload toast.
     await this.showUpload(page, filename);
 
-    // Post-action pause so the page has time to react to the change
-    // event (parse the SVG, render it, surface text elements, etc).
+    // Post-action pause so the page has time to react.
     await page.waitForTimeout(this.config.postActionMs);
   }
 }
