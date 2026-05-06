@@ -20,7 +20,7 @@ import { mkdir, readFile, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import type { Action, ActionTiming } from "demopilot-shared";
-import { costUsd, DemoPilotError } from "demopilot-shared";
+import { costUsd, DemoPilotError, Errors } from "demopilot-shared";
 import { chromium, type BrowserContext, type Page } from "playwright";
 import { createCinematographer } from "./cinematographer.js";
 import { encodeVideo } from "./ffmpeg-pipeline.js";
@@ -721,66 +721,152 @@ export async function recordScript(
  * the record (pass 1) flow where we just need the actions to *happen*
  * so the LLM can see the next page state — no cursor animations, no
  * dwell time, no overlays.
+ *
+ * Wraps any Playwright TimeoutError as `Errors.selectorNotFound` so
+ * the agent loop's retry branch (which keys on `code ===
+ * "SELECTOR_NOT_FOUND"`) actually fires. Otherwise a single bad
+ * selector would kill the whole recording.
  */
 async function performActionRaw(page: Page, action: Action): Promise<void> {
-  switch (action.action) {
-    case "click":
-      await page.locator(action.selector).first().click({ timeout: 5000 });
-      break;
-    case "type":
-      await page.locator(action.selector).first().fill(action.value, { timeout: 5000 });
-      break;
-    case "scroll":
-      await page.mouse.wheel(
-        action.direction === "right"
-          ? action.amount
-          : action.direction === "left"
-            ? -action.amount
-            : 0,
-        action.direction === "down"
-          ? action.amount
-          : action.direction === "up"
-            ? -action.amount
-            : 0,
-      );
-      break;
-    case "hover":
-      await page.locator(action.selector).first().hover({ timeout: 5000 });
-      break;
-    case "navigate":
-      await page.goto(action.url, {
-        waitUntil: "domcontentloaded",
-        timeout: 15000,
+  try {
+    switch (action.action) {
+      case "click":
+        await page.locator(action.selector).first().click({ timeout: 5000 });
+        break;
+      case "type":
+        await page
+          .locator(action.selector)
+          .first()
+          .fill(action.value, { timeout: 5000 });
+        break;
+      case "scroll":
+        await page.mouse.wheel(
+          action.direction === "right"
+            ? action.amount
+            : action.direction === "left"
+              ? -action.amount
+              : 0,
+          action.direction === "down"
+            ? action.amount
+            : action.direction === "up"
+              ? -action.amount
+              : 0,
+        );
+        break;
+      case "hover":
+        await page.locator(action.selector).first().hover({ timeout: 5000 });
+        break;
+      case "navigate":
+        await page.goto(action.url, {
+          waitUntil: "domcontentloaded",
+          timeout: 15000,
+        });
+        // Brief settle so client-side hydration finishes before the LLM probes.
+        await page.waitForTimeout(400);
+        break;
+      case "wait":
+        await page.waitForTimeout(action.ms);
+        break;
+      case "select":
+        await page
+          .locator(action.selector)
+          .first()
+          .selectOption(action.value, { timeout: 5000 });
+        break;
+      case "key":
+        if (action.selector) {
+          await page
+            .locator(action.selector)
+            .first()
+            .press(action.key, { timeout: 5000 });
+        } else {
+          await page.keyboard.press(action.key);
+        }
+        break;
+      case "upload":
+        await performUploadRaw(page, action.selector, action.path);
+        break;
+      case "done":
+        // No-op; signals end.
+        break;
+    }
+  } catch (err) {
+    // Convert Playwright TimeoutError → SELECTOR_NOT_FOUND so the agent
+    // recovery branch fires. Pass through DemoPilotErrors unchanged
+    // (performUploadRaw already throws those for unresolvable inputs).
+    if (DemoPilotError.isDemoPilotError(err)) throw err;
+    if (err instanceof Error && err.name === "TimeoutError") {
+      const sel =
+        "selector" in action
+          ? (action as { selector?: string }).selector ?? action.action
+          : action.action;
+      throw new DemoPilotError({
+        code: "SELECTOR_NOT_FOUND",
+        userMessage:
+          `Couldn't perform ${action.action} on "${sel}" within 5s. ` +
+          "The selector may not match a real element, or the element " +
+          "may not be interactable (e.g. setInputFiles on a styled " +
+          'div instead of an `input[type="file"]`).',
+        retryHint: "manual",
+        context: { action: action.action, selector: sel },
+        cause: err,
       });
-      // Brief settle so client-side hydration finishes before the LLM probes.
-      await page.waitForTimeout(400);
-      break;
-    case "wait":
-      await page.waitForTimeout(action.ms);
-      break;
-    case "select":
-      await page
-        .locator(action.selector)
-        .first()
-        .selectOption(action.value, { timeout: 5000 });
-      break;
-    case "key":
-      if (action.selector) {
-        await page.locator(action.selector).first().press(action.key, { timeout: 5000 });
-      } else {
-        await page.keyboard.press(action.key);
-      }
-      break;
-    case "upload":
-      await page
-        .locator(action.selector)
-        .first()
-        .setInputFiles(action.path, { timeout: 5000 });
-      break;
-    case "done":
-      // No-op; signals end.
-      break;
+    }
+    throw err;
   }
+}
+
+/**
+ * Upload helper that mirrors the cinematographer's smart resolution:
+ * if the LLM-provided selector isn't itself an `<input type="file">`,
+ * look for one as a descendant of that element, then anywhere on the
+ * page. SaaS pages typically render a styled <button>/<div> with a
+ * hidden file input as a sibling or descendant — the visible thing
+ * is what's discoverable via accessibility, but only the input
+ * accepts setInputFiles.
+ */
+async function performUploadRaw(
+  page: Page,
+  selector: string,
+  filePath: string,
+): Promise<void> {
+  const userLocator = page.locator(selector).first();
+  await userLocator
+    .waitFor({ state: "attached", timeout: 5000 })
+    .catch(() => {
+      throw Errors.selectorNotFound(selector, 0);
+    });
+
+  const isFileInput = await userLocator
+    .evaluate(
+      (el) =>
+        el instanceof HTMLInputElement && el.type.toLowerCase() === "file",
+    )
+    .catch(() => false);
+
+  let inputLocator = userLocator;
+  if (!isFileInput) {
+    const descendant = userLocator.locator('input[type="file"]').first();
+    if ((await descendant.count()) > 0) {
+      inputLocator = descendant;
+    } else {
+      const pageWide = page.locator('input[type="file"]').first();
+      if ((await pageWide.count()) === 0) {
+        throw new DemoPilotError({
+          code: "SELECTOR_NOT_FOUND",
+          userMessage:
+            `Upload target "${selector}" is not a file input and the ` +
+            "page has no <input type=\"file\"> anywhere. The agent " +
+            "should pick a different selector or check the page state.",
+          retryHint: "manual",
+          context: { selector },
+        });
+      }
+      inputLocator = pageWide;
+    }
+  }
+
+  await inputLocator.setInputFiles(filePath, { timeout: 5000 });
 }
 
 /**

@@ -266,9 +266,11 @@ When the digest shows a label like \`input[type=text] "Email (you@example.com)"\
 
 If the user's goal mentions a specific file path on disk (e.g., "upload ~/Documents/wedding.svg" or "use the file at /path/to/x"), use the \`upload\` tool with the file path. Do NOT click an "Upload" button hoping a file picker appears — the OS file picker is an OS-level dialog that you cannot drive. The upload tool bypasses the picker entirely (Playwright sets the input directly).
 
-The upload tool's "selector" should be either:
-  - The visible drop zone (e.g., text=Drop your SVG)
-  - The file input itself (e.g., input[type="file"][accept=".svg"]) — even if it's class="hidden", DemoPilot finds the visible click target automatically
+The upload tool's "selector" should be ONE of, in order of preference:
+  1. The file input itself: \`input[type="file"]\` (with optional attribute filter like \`[accept=".svg"]\` if multiple inputs exist). This is ALWAYS the safest choice — the input is what setInputFiles actually sets, and DemoPilot animates the cursor to the visible upload button automatically. Even if the input is hidden (display:none, class=hidden, opacity:0), targeting it directly works.
+  2. The visible drop zone via its text: \`text=Drop your SVG here\` — only when a drop zone clearly exists.
+
+NEVER use a styled \`<div role="button">\`, \`<label>\`, or \`<button>\` as the upload selector — those are not file inputs and setInputFiles will fail. If the digest shows multiple Upload-ish buttons, find the matching \`input[type="file"]\` element on the page and target that.
 
 When the upload SUCCEEDS but the page rejects the file (validation error, unsupported format, file too large), the page will show an error message in the digest or screenshot. If you see "Failed to process …" or similar, the file is bad — emit \`done\` with intent="The file couldn't be processed by the page" rather than thrashing for selectors that won't appear.
 
