@@ -15,6 +15,10 @@
 // Provider abstraction lets us swap Anthropic ↔ OpenAI without orchestrator
 // changes. Day 3 ships Anthropic only; OpenAI variant lands when needed.
 
+import { spawn } from "node:child_process";
+import { readFile } from "node:fs/promises";
+import { resolve as resolvePath, sep } from "node:path";
+
 import Anthropic from "@anthropic-ai/sdk";
 import type { Action } from "demopilot-shared";
 import { DemoPilotError, Errors } from "demopilot-shared";
@@ -46,6 +50,14 @@ export interface LLMRequest {
    */
   stepIndex: number;
   maxSteps: number;
+  /**
+   * Optional absolute path to the demo target's source code. When set,
+   * the agent gets `search_code` and `read_file` tools so it can ground
+   * its selectors in real component code (e.g., look up the actual
+   * data-testid for a button instead of guessing). Restricted to paths
+   * inside this root.
+   */
+  sourceRoot?: string;
 }
 
 export interface LLMResponse {
@@ -234,6 +246,62 @@ const TOOLS: ToolDef[] = [
   },
 ];
 
+// ── Code-introspection tools (only registered when sourceRoot is set) ────
+//
+// These don't end the turn — they let the agent look up real selectors
+// from the demo target's source before committing to an action. After
+// the model uses one of these, the orchestrator returns the result and
+// the model continues thinking. The turn ends only when the model
+// emits a real action tool (click/type/etc.) or `done`.
+
+const CODE_TOOLS: ToolDef[] = [
+  {
+    name: "search_code",
+    description:
+      "Search the demo target's source code (ripgrep). Use BEFORE committing to a selector when uncertain, or AFTER a selector failure to find the real one. Excludes node_modules / .next / dist. Returns up to ~80 matching lines with file paths.",
+    input_schema: {
+      type: "object",
+      properties: {
+        pattern: {
+          type: "string",
+          description:
+            "ripgrep regex pattern. Examples: 'data-testid=\"upload' to find upload-related testids; 'placeholder=' inside a known file; 'Personalize' to find any component mentioning that text.",
+        },
+        filetype: {
+          type: "string",
+          description:
+            "Optional file-type filter: 'tsx' | 'jsx' | 'ts' | 'js' | 'vue' | 'svelte' | 'html' | 'css'. Skip for cross-file search.",
+        },
+      },
+      required: ["pattern"],
+    },
+  },
+  {
+    name: "read_file",
+    description:
+      "Read a file from the demo target's source code, relative to source root. Use after search_code to see the full component (props, conditional rendering, exact attribute values). Capped at 400 lines per call — use lineStart/lineCount for big files.",
+    input_schema: {
+      type: "object",
+      properties: {
+        path: {
+          type: "string",
+          description:
+            "Path relative to source root (e.g. 'app/personalize/page.tsx' or 'components/SVGUploader.tsx'). Absolute paths or '..' traversal are rejected.",
+        },
+        lineStart: {
+          type: "number",
+          description: "Optional 1-indexed start line.",
+        },
+        lineCount: {
+          type: "number",
+          description: "Optional number of lines to read (max 400).",
+        },
+      },
+      required: ["path"],
+    },
+  },
+];
+
 const SYSTEM_PROMPT = `You are DemoPilot's agent loop. The user gives a high-level goal. You drive a real Chrome browser by emitting ONE action per turn. Each action becomes a step in a polished demo video.
 
 # Selectors
@@ -306,7 +374,29 @@ If the last entry in the history says "FAILED: …", your previous selector didn
   2. The page navigated or re-rendered, so the screenshot is stale relative to your selector. Look at the latest screenshot.
   3. The page is in an error state (e.g., upload was rejected). The element you expect doesn't exist. Emit \`done\` rather than thrashing.
 
-If you've failed twice in a row on similar selectors, change your STRATEGY, not just the selector — try a different element, or emit \`done\` if the goal can't be reached.`;
+If you've failed twice in a row on similar selectors, change your STRATEGY, not just the selector — try a different element, or emit \`done\` if the goal can't be reached.
+
+# Source-code tools (when available)
+
+If the user provided the demo target's source code, you'll see two extra tools: \`search_code\` and \`read_file\`. These DO NOT end the turn — you can call them, see the result, then call them again, and finally emit a real action.
+
+Use them WHEN:
+  - A previous selector failed and you're about to retry. \`search_code('text-of-the-button')\` will show you the real component, including its data-testid / aria-label / exact text.
+  - You're about to commit to a selector for a critical step (file upload, form submit) and want to verify the real attribute. Better to spend one search than to retry-loop.
+  - The page is multi-state (e.g., a panel only renders after upload completes) and you need to know the post-state structure. Search the source for the conditional render.
+
+DON'T use them WHEN:
+  - The digest already shows the element clearly. Don't burn tokens on confirming the obvious.
+  - You're on a static landing page with simple links. The digest is enough.
+
+Searches use ripgrep regex. Useful patterns:
+  - search_code('data-testid="upload') — find upload-related testids
+  - search_code('Personalize', filetype: 'tsx') — find React components mentioning the word
+  - search_code('input.*placeholder') — list inputs with placeholders
+
+After a search, follow up with read_file(path) to see the full component if matches need more context.
+
+The PRODUCT of these tools is a better selector for your NEXT action tool. Don't search forever — typically 1-2 lookups per failure, then commit to an action.`;
 
 class AnthropicClient implements LLMClient {
   readonly modelId: string;
@@ -337,62 +427,267 @@ class AnthropicClient implements LLMClient {
             })
             .join("\n"),
       "",
-      "Pick exactly ONE tool call for the next action. Look at the screenshot for visual context.",
+      request.sourceRoot
+        ? `Source code is available at ${request.sourceRoot}. Use search_code / read_file when you need to verify selectors before committing.`
+        : "Pick exactly ONE tool call for the next action. Look at the screenshot for visual context.",
     ].join("\n");
 
-    let response: Anthropic.Messages.Message;
-    try {
-      response = await this.anthropic.messages.create({
-        model: this.modelId,
-        max_tokens: 1024,
-        system: SYSTEM_PROMPT,
-        tools: TOOLS as unknown as Anthropic.Messages.Tool[],
-        tool_choice: { type: "any" },
-        messages: [
+    // Tools available this turn: actions always, code tools only when
+    // sourceRoot is set. Mixing them in a single tool_choice="any" call
+    // lets the model pick code tools first (info-gathering) and then
+    // settle on an action — all within this single nextAction call.
+    const tools = request.sourceRoot
+      ? [...TOOLS, ...CODE_TOOLS]
+      : TOOLS;
+
+    // Conversation state. Starts with the user's turn (image + digest +
+    // history). Each iteration: model returns a tool_use → if it's a
+    // code tool, we execute, append the result, and loop. If it's an
+    // action tool, we return.
+    const messages: Anthropic.Messages.MessageParam[] = [
+      {
+        role: "user",
+        content: [
           {
-            role: "user",
-            content: [
-              {
-                type: "image",
-                source: {
-                  type: "base64",
-                  media_type: "image/png",
-                  data: request.screenshotBase64,
-                },
-              },
-              { type: "text", text: userText },
-            ],
+            type: "image",
+            source: {
+              type: "base64",
+              media_type: "image/png",
+              data: request.screenshotBase64,
+            },
           },
+          { type: "text", text: userText },
         ],
-      });
-    } catch (err) {
-      throw mapAnthropicError(err);
-    }
-
-    const toolUse = response.content.find(
-      (block): block is Anthropic.Messages.ToolUseBlock =>
-        block.type === "tool_use",
-    );
-    if (!toolUse) {
-      throw new DemoPilotError({
-        code: "LLM_MALFORMED_RESPONSE",
-        userMessage:
-          "The model responded without picking an action. Retry once or check the goal phrasing.",
-        retryHint: "auto",
-        context: { rawResponse: response.content },
-      });
-    }
-
-    const action = toolUseToAction(toolUse);
-    return {
-      action,
-      usage: {
-        inputTokens: response.usage.input_tokens,
-        outputTokens: response.usage.output_tokens,
       },
-      modelId: this.modelId,
-    };
+    ];
+
+    let totalInput = 0;
+    let totalOutput = 0;
+    const MAX_TOOL_ITERATIONS = 8;
+
+    for (let iter = 0; iter < MAX_TOOL_ITERATIONS; iter++) {
+      let response: Anthropic.Messages.Message;
+      try {
+        response = await this.anthropic.messages.create({
+          model: this.modelId,
+          max_tokens: 1024,
+          system: SYSTEM_PROMPT,
+          tools: tools as unknown as Anthropic.Messages.Tool[],
+          tool_choice: { type: "any" },
+          messages,
+        });
+      } catch (err) {
+        throw mapAnthropicError(err);
+      }
+      totalInput += response.usage.input_tokens;
+      totalOutput += response.usage.output_tokens;
+
+      const toolUses = response.content.filter(
+        (block): block is Anthropic.Messages.ToolUseBlock =>
+          block.type === "tool_use",
+      );
+      if (toolUses.length === 0) {
+        throw new DemoPilotError({
+          code: "LLM_MALFORMED_RESPONSE",
+          userMessage:
+            "The model responded without picking an action. Retry once or check the goal phrasing.",
+          retryHint: "auto",
+          context: { rawResponse: response.content },
+        });
+      }
+
+      // If any tool_use is a real action (or done), pick it as the
+      // turn's outcome. Code tools only matter when there's no action
+      // in the response.
+      const actionTool = toolUses.find((t) => !isCodeToolName(t.name));
+      if (actionTool) {
+        return {
+          action: toolUseToAction(actionTool),
+          usage: { inputTokens: totalInput, outputTokens: totalOutput },
+          modelId: this.modelId,
+        };
+      }
+
+      // All tools were code tools — execute them, append results, loop.
+      messages.push({ role: "assistant", content: response.content });
+      const toolResults: Anthropic.Messages.ToolResultBlockParam[] = [];
+      for (const tool of toolUses) {
+        const result = await executeCodeTool(
+          tool.name,
+          tool.input as Record<string, unknown>,
+          request.sourceRoot,
+        );
+        toolResults.push({
+          type: "tool_result",
+          tool_use_id: tool.id,
+          content: result,
+        });
+      }
+      messages.push({ role: "user", content: toolResults });
+    }
+
+    throw new DemoPilotError({
+      code: "LLM_MALFORMED_RESPONSE",
+      userMessage:
+        `Model did not commit to an action after ${MAX_TOOL_ITERATIONS} ` +
+        "code-tool iterations. It may be looping on searches without deciding.",
+      retryHint: "manual",
+    });
   }
+}
+
+/** True if this tool name is a code-introspection tool (not an action). */
+function isCodeToolName(name: string): boolean {
+  return name === "search_code" || name === "read_file";
+}
+
+/**
+ * Execute a code-introspection tool call and return its text result for
+ * feeding back to the LLM. Errors are returned as text (so the model
+ * can react) rather than thrown — the surrounding agent loop only
+ * cares about action-tool failures.
+ */
+async function executeCodeTool(
+  name: string,
+  input: Record<string, unknown>,
+  sourceRoot: string | undefined,
+): Promise<string> {
+  if (!sourceRoot) {
+    return "ERROR: source code is not available for this run.";
+  }
+  try {
+    if (name === "search_code") {
+      const pattern = String(input["pattern"] ?? "");
+      const filetype = input["filetype"] as string | undefined;
+      if (!pattern) return "ERROR: search_code requires a 'pattern'.";
+      return await runRipgrep(pattern, sourceRoot, filetype);
+    }
+    if (name === "read_file") {
+      const rawPath = String(input["path"] ?? "");
+      const lineStart =
+        typeof input["lineStart"] === "number"
+          ? (input["lineStart"] as number)
+          : undefined;
+      const lineCount =
+        typeof input["lineCount"] === "number"
+          ? (input["lineCount"] as number)
+          : undefined;
+      if (!rawPath) return "ERROR: read_file requires a 'path'.";
+      return await readSourceFile(rawPath, sourceRoot, lineStart, lineCount);
+    }
+    return `ERROR: unknown code tool '${name}'.`;
+  } catch (err) {
+    return `ERROR: ${(err as Error).message}`;
+  }
+}
+
+const RG_EXCLUDES = [
+  "!node_modules",
+  "!.next",
+  "!.git",
+  "!dist",
+  "!build",
+  "!.turbo",
+  "!.cache",
+  "!coverage",
+  "!*.lock",
+  "!*.log",
+];
+
+const SEARCH_OUTPUT_CAP = 6000; // chars sent back to the LLM
+const SEARCH_LINE_CAP = 80;
+
+/** Run ripgrep against the source root. Returns LLM-friendly text. */
+function runRipgrep(
+  pattern: string,
+  sourceRoot: string,
+  filetype: string | undefined,
+): Promise<string> {
+  const args = ["-n", "--column", "--no-heading", "-S", "--max-count", "20"];
+  for (const g of RG_EXCLUDES) args.push("--glob", g);
+  if (filetype) args.push("-t", filetype);
+  args.push("-e", pattern, sourceRoot);
+
+  return new Promise((resolve) => {
+    let stdout = "";
+    let stderr = "";
+    const proc = spawn("rg", args, { stdio: ["ignore", "pipe", "pipe"] });
+    proc.stdout.on("data", (c: Buffer) => {
+      stdout += c.toString();
+    });
+    proc.stderr.on("data", (c: Buffer) => {
+      stderr += c.toString();
+    });
+    proc.on("error", (err) => {
+      resolve(`ERROR: failed to spawn ripgrep: ${err.message}`);
+    });
+    proc.on("close", (code) => {
+      if (code === 1) {
+        resolve(`(no matches for /${pattern}/${filetype ? ` in *.${filetype}` : ""})`);
+        return;
+      }
+      if (code !== 0 && code !== null) {
+        resolve(`ERROR: ripgrep exit ${code}: ${stderr.trim()}`);
+        return;
+      }
+      // Strip the absolute prefix to keep paths short.
+      const prefix = sourceRoot.endsWith(sep) ? sourceRoot : sourceRoot + sep;
+      const lines = stdout.split("\n").filter((l) => l.length > 0);
+      const trimmed = lines
+        .map((l) => l.replace(prefix, ""))
+        .slice(0, SEARCH_LINE_CAP)
+        .join("\n");
+      const more =
+        lines.length > SEARCH_LINE_CAP
+          ? `\n… ${lines.length - SEARCH_LINE_CAP} more matches truncated. Refine pattern.`
+          : "";
+      const out = trimmed + more;
+      resolve(
+        out.length > SEARCH_OUTPUT_CAP
+          ? out.slice(0, SEARCH_OUTPUT_CAP) + "\n… [truncated]"
+          : out,
+      );
+    });
+  });
+}
+
+const READ_DEFAULT_LINES = 200;
+const READ_MAX_LINES = 400;
+
+/** Read a file inside the source root, optionally a slice. */
+async function readSourceFile(
+  rawPath: string,
+  sourceRoot: string,
+  lineStart: number | undefined,
+  lineCount: number | undefined,
+): Promise<string> {
+  // Path-traversal guard: resolve and ensure it stays inside sourceRoot.
+  const abs = resolvePath(sourceRoot, rawPath);
+  const rootAbs = resolvePath(sourceRoot);
+  const rootWithSep = rootAbs.endsWith(sep) ? rootAbs : rootAbs + sep;
+  if (abs !== rootAbs && !abs.startsWith(rootWithSep)) {
+    return `ERROR: path '${rawPath}' resolves outside the source root.`;
+  }
+
+  let content: string;
+  try {
+    content = await readFile(abs, "utf8");
+  } catch (err) {
+    return `ERROR: ${(err as NodeJS.ErrnoException).code ?? "read failed"}: ${rawPath}`;
+  }
+
+  const allLines = content.split("\n");
+  const start = Math.max(1, lineStart ?? 1);
+  const count = Math.min(READ_MAX_LINES, lineCount ?? READ_DEFAULT_LINES);
+  const slice = allLines.slice(start - 1, start - 1 + count);
+  const header =
+    `// ${rawPath}` +
+    (allLines.length > slice.length
+      ? ` (lines ${start}–${start + slice.length - 1} of ${allLines.length})`
+      : "");
+  return `${header}\n${slice
+    .map((l, i) => `${String(start + i).padStart(4, " ")}  ${l}`)
+    .join("\n")}`;
 }
 
 function toolUseToAction(toolUse: Anthropic.Messages.ToolUseBlock): Action {

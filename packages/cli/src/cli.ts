@@ -1,4 +1,7 @@
 #!/usr/bin/env node
+import { stat } from "node:fs/promises";
+import { resolve as resolvePath } from "node:path";
+
 import { Command } from "commander";
 import { DemoPilotError, formatCost } from "demopilot-shared";
 import {
@@ -41,6 +44,10 @@ program
   )
   .option("--profile <dir>", "DemoPilot Chrome profile dir")
   .option("--max-steps <n>", "hard cap on LLM iterations", "30")
+  .option(
+    "--source <path>",
+    "absolute path to the demo target's source code. Enables search_code / read_file tools so the agent can ground selectors in real component code instead of guessing from the accessibility digest.",
+  )
   .action(
     async (
       goal: string,
@@ -49,18 +56,24 @@ program
         out: string;
         profile?: string;
         maxSteps: string;
+        source?: string;
       },
     ) => {
       try {
+        const sourceRoot = await resolveSourceRoot(opts.source);
         console.log(
           `[demopilot] recording "${goal}" starting at ${opts.url}…`,
         );
+        if (sourceRoot) {
+          console.log(`[demopilot] source code available at ${sourceRoot}`);
+        }
         const result = await recordScript({
           goal,
           startUrl: opts.url,
           outputPath: opts.out,
           maxSteps: Number(opts.maxSteps),
           ...(opts.profile !== undefined && { profileDir: opts.profile }),
+          ...(sourceRoot !== undefined && { sourceRoot }),
         });
         reportRecord(result);
       } catch (err) {
@@ -194,6 +207,31 @@ function parseViewport(
     process.exit(2);
   }
   return { width, height };
+}
+
+/**
+ * Validate the --source path. Returns an absolute path or undefined.
+ * Exits the process if the user passed something that doesn't exist
+ * or isn't a directory — better to fail fast than silently lose the
+ * source-code grounding.
+ */
+async function resolveSourceRoot(
+  raw: string | undefined,
+): Promise<string | undefined> {
+  if (!raw) return undefined;
+  const abs = resolvePath(raw);
+  let s;
+  try {
+    s = await stat(abs);
+  } catch {
+    console.error(`[demopilot] --source path not found: ${abs}`);
+    process.exit(2);
+  }
+  if (!s.isDirectory()) {
+    console.error(`[demopilot] --source must be a directory: ${abs}`);
+    process.exit(2);
+  }
+  return abs;
 }
 
 function reportRecord(result: RecordResult): void {

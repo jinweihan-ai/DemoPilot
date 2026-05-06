@@ -95,6 +95,14 @@ export interface RecordRequest {
   maxSteps?: number;
   /** Suppress live progress logging to stderr. Default false. */
   quiet?: boolean;
+  /**
+   * Optional absolute path to the demo target's source code. When set,
+   * the agent gets `search_code` and `read_file` tools so it can ground
+   * selectors in real component code instead of guessing from the
+   * accessibility digest. Massively improves reliability on dynamic
+   * SaaS pages where the digest doesn't show every possible state.
+   */
+  sourceRoot?: string;
 }
 
 export interface RecordResult {
@@ -626,6 +634,9 @@ export async function recordScript(
         history,
         stepIndex: step,
         maxSteps,
+        ...(request.sourceRoot !== undefined && {
+          sourceRoot: request.sourceRoot,
+        }),
       });
       const llmMs = Date.now() - turnStart;
       totalInput += response.usage.inputTokens;
