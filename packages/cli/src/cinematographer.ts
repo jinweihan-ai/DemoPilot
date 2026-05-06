@@ -94,18 +94,36 @@ function buildCursorInjectorScript(config: Required<CinematographerConfig>): str
 (function () {
   if (window.__demopilotCursor) return;
 
-  function setup() {
-    if (window.__demopilotCursor) return;
-    const root = document.documentElement || document.body;
-    if (!root) { setTimeout(setup, 0); return; }
-    install(root);
+  // Init scripts run at document_start — before the parser has created
+  // <html>. We can't wait for DOMContentLoaded (that fires AFTER the
+  // page has parsed and rendered many frames; that's the source of the
+  // visible flash). Instead, MutationObserver fires synchronously the
+  // moment the parser creates documentElement, before any visible
+  // content paints.
+  function start() {
+    if (document.documentElement) {
+      install(document.documentElement);
+      return;
+    }
+    if (typeof MutationObserver === "function") {
+      const obs = new MutationObserver(function () {
+        if (document.documentElement) {
+          obs.disconnect();
+          install(document.documentElement);
+        }
+      });
+      obs.observe(document, { childList: true });
+    } else {
+      // Pre-2014 browsers; we don't actually support these.
+      const id = setInterval(function () {
+        if (document.documentElement) {
+          clearInterval(id);
+          install(document.documentElement);
+        }
+      }, 4);
+    }
   }
-
-  if (document.readyState === "loading" && !document.documentElement) {
-    document.addEventListener("DOMContentLoaded", setup, { once: true });
-  } else {
-    setup();
-  }
+  start();
 
   function install(parent) {
     if (window.__demopilotCursor) return;
@@ -843,22 +861,38 @@ class CinematographerImpl implements Cinematographer {
       throw Errors.selectorNotFound(selector, this.timeline.length);
     }
 
-    // Scroll the target to the vertical CENTER of the viewport (not just
-    // "into view"). Better video framing — the action lands where the
-    // viewer is already looking. block:'center' uses the viewport's
-    // midline; smooth gives a visible scroll motion before the click.
-    await locator
-      .evaluate((el) => {
-        (el as HTMLElement).scrollIntoView({
-          block: "center",
-          inline: "center",
-          behavior: "smooth",
-        });
-      })
-      .catch(() => {});
-    // Wait for smooth scroll to settle. Page-driven smooth scroll typically
-    // completes in ~400ms; padding to 500ms catches slower cases.
-    await page.waitForTimeout(500);
+    // Scroll the target into the comfortable middle band of the viewport
+    // — but ONLY if it's actually outside that band. Re-centering an
+    // already-centered element causes a visible page-content shift on
+    // every action ("flash" in user feedback). The middle 60% of the
+    // viewport is good-enough framing; we only scroll when the target
+    // is outside it.
+    const viewport = page.viewportSize() ?? { width: 1280, height: 720 };
+    const initialBox = await locator.boundingBox();
+    if (initialBox) {
+      const elemCenterY = initialBox.y + initialBox.height / 2;
+      const lowerBound = viewport.height * 0.2;
+      const upperBound = viewport.height * 0.8;
+      const inViewport =
+        initialBox.y >= 0 && initialBox.y + initialBox.height <= viewport.height;
+      const inMiddleBand =
+        inViewport && elemCenterY >= lowerBound && elemCenterY <= upperBound;
+      if (!inMiddleBand) {
+        await locator
+          .evaluate((el) => {
+            (el as HTMLElement).scrollIntoView({
+              block: "center",
+              inline: "center",
+              behavior: "smooth",
+            });
+          })
+          .catch(() => {});
+        // Wait for smooth scroll to settle. Page-driven smooth scroll
+        // typically completes in ~400ms; padding to 500ms catches
+        // slower cases.
+        await page.waitForTimeout(500);
+      }
+    }
 
     const box = await locator.boundingBox();
     if (!box) throw Errors.selectorNotFound(selector, this.timeline.length);
