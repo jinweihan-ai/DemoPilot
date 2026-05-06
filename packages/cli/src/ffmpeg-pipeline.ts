@@ -74,9 +74,31 @@ export interface EncodeResult {
  * Special chars per ffmpeg drawtext docs:
  *   `\` (escape itself, must be doubled), `:` (option separator),
  *   `'` (string delimiter), `%` (parameter expansion).
+ *
+ * Control chars (newlines, CR, tabs, NULs) are NOT escapable inside
+ * a drawtext expression and have been observed to corrupt ffmpeg's
+ * filter-graph parser (manifests as "No such filter: '<duration>'" —
+ * the filter parser thinks a downstream `enable='between(t,X,Y)'`
+ * value is a separate filter because the chain got broken). Replace
+ * them with a single space before doing the escape pass.
  */
 export function escapeDrawText(caption: string): string {
-  return caption
+  // Strip ASCII control chars (newlines, tabs, CR, NUL, DEL, ...) and
+  // collapse whitespace. Control chars are NOT escapable inside drawtext
+  // expressions and have been observed to corrupt ffmpeg's filter-graph
+  // parser ("No such filter: '<duration>'" — the parser thinks a
+  // downstream enable='between(t,X,Y)' value is a separate filter
+  // because a stray newline broke the chain string). A codepoint loop
+  // is used because regex character classes with raw control chars
+  // don't survive cleanly through every tool / editor.
+  let cleaned = "";
+  for (let i = 0; i < caption.length; i++) {
+    const c = caption.charCodeAt(i);
+    cleaned += c < 32 || c === 127 ? " " : caption[i];
+  }
+  return cleaned
+    .replace(/\s+/g, " ")
+    .trim()
     .replace(/\\/g, "\\\\")
     .replace(/'/g, "\\'")
     .replace(/:/g, "\\:")
@@ -301,24 +323,62 @@ function runFfmpeg(bin: string, args: ReadonlyArray<string>): Promise<void> {
       stderr += chunk.toString();
     });
     proc.on("error", (err) => {
-      reject(
-        new DemoPilotError({
-          code: "FFMPEG_FAILED",
-          userMessage: "Failed to run ffmpeg.",
-          retryHint: "manual",
-          context: { stderr: err.message },
-          cause: err,
-        }),
-      );
+      void dumpFfmpegArgs(args, err.message).then(() => {
+        reject(
+          new DemoPilotError({
+            code: "FFMPEG_FAILED",
+            userMessage:
+              "Failed to run ffmpeg. Args dumped to ~/.demopilot/last-ffmpeg-args.txt for inspection.",
+            retryHint: "manual",
+            context: { stderr: err.message },
+            cause: err,
+          }),
+        );
+      });
     });
     proc.on("close", (exitCode) => {
       if (exitCode === 0) {
         resolve();
       } else {
-        reject(Errors.ffmpegFailed(stderr));
+        // Dump the full filter chain so the user (and the next debug
+        // session) can see exactly what ffmpeg choked on. The error's
+        // stderr only shows the parser's complaint; the args show the
+        // input that triggered it.
+        void dumpFfmpegArgs(args, stderr).then(() => {
+          reject(Errors.ffmpegFailed(stderr));
+        });
       }
     });
   });
+}
+
+/**
+ * On ffmpeg failure, write the full args list (one per line) plus the
+ * captured stderr to ~/.demopilot/last-ffmpeg-args.txt. The filter
+ * graph for a 60s video with 20+ captions can be 10KB+ — too long for
+ * the error context, but invaluable for diagnosing parser failures
+ * like "No such filter: '<duration>'" where the chain got broken at
+ * a specific point.
+ */
+async function dumpFfmpegArgs(
+  args: ReadonlyArray<string>,
+  stderrText: string,
+): Promise<void> {
+  try {
+    const { writeFile, mkdir } = await import("node:fs/promises");
+    const { homedir } = await import("node:os");
+    const { join } = await import("node:path");
+    const dir = join(homedir(), ".demopilot");
+    await mkdir(dir, { recursive: true });
+    const out =
+      "# ffmpeg failed. Args (one per line, then stderr below):\n\n" +
+      args.map((a, i) => `[${i}] ${a}`).join("\n") +
+      "\n\n# === stderr ===\n\n" +
+      stderrText;
+    await writeFile(join(dir, "last-ffmpeg-args.txt"), out, "utf8");
+  } catch {
+    // best-effort
+  }
 }
 
 /** Get duration of a media file via ffmpeg stderr parsing. */
