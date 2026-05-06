@@ -642,8 +642,15 @@ function compactHistory(
  *
  * Tool-use IDs are unique per LLM call, so we never have orphan
  * references after a wholesale-drop.
+ *
+ * KEEP_TURNS=3 because each turn carries a full PNG screenshot (~12-50K
+ * tokens). Five turns of images alone could approach the 200K context
+ * limit before we even count digests / tool_results / assistant text.
+ * The compact action-history text in each new user message preserves
+ * the high-level sequence across the trim line, so the model never
+ * loses sight of what it has been doing — just the verbose past frames.
  */
-const KEEP_TURNS = 5;
+const KEEP_TURNS = 3;
 
 function trimSession(session: LLMSession): void {
   const messages = session.messages;
@@ -925,13 +932,14 @@ function describeAction(a: Action): string {
 
 function mapAnthropicError(err: unknown): DemoPilotError {
   if (err instanceof Anthropic.APIError) {
-    if (err.status === 429) {
+    const status = err.status ?? 0;
+    if (status === 429) {
       // Anthropic rate limit. retry-after is on the response headers.
       const ra = (err.headers?.["retry-after"] as string | undefined) ?? "";
       const retryAfterSeconds = ra ? Number(ra) : undefined;
       return Errors.llmRateLimit(retryAfterSeconds);
     }
-    if (err.status === 401 || err.status === 403) {
+    if (status === 401 || status === 403) {
       return new DemoPilotError({
         code: "LLM_AUTH",
         userMessage:
@@ -940,12 +948,56 @@ function mapAnthropicError(err: unknown): DemoPilotError {
         cause: err,
       });
     }
-    if ((err.status ?? 0) >= 500 || err.status === 0) {
+    if (status === 400 || status === 422) {
+      // Bad request — usually a request-shape issue (malformed messages
+      // array, oversized payload, etc.). Surface the actual API message
+      // so the user can see what's wrong instead of a generic
+      // "couldn't reach Anthropic" red herring.
+      const apiMessage = extractApiMessage(err) ?? err.message;
+      return new DemoPilotError({
+        code: "LLM_MALFORMED_RESPONSE",
+        userMessage: `Anthropic rejected the request (${status}): ${apiMessage}`,
+        retryHint: "manual",
+        context: { status, apiMessage },
+        cause: err,
+      });
+    }
+    if (status >= 500 || status === 0) {
       return Errors.llmUnavailable("Anthropic", err);
     }
+    // Any other 4xx — also expose the message rather than masking it.
+    const apiMessage = extractApiMessage(err) ?? err.message;
+    return new DemoPilotError({
+      code: "LLM_UNAVAILABLE",
+      userMessage: `Anthropic returned ${status}: ${apiMessage}`,
+      retryHint: "manual",
+      context: { provider: "Anthropic", status, apiMessage },
+      cause: err,
+    });
   }
-  // Network errors, etc.
-  return Errors.llmUnavailable("Anthropic", err);
+  // Genuine network failures — connection refused, DNS, timeouts, etc.
+  // Include the underlying message so "couldn't reach" doesn't hide
+  // the actual cause.
+  const message = err instanceof Error ? err.message : String(err);
+  return new DemoPilotError({
+    code: "LLM_UNAVAILABLE",
+    userMessage: `Couldn't reach Anthropic: ${message}`,
+    retryHint: "manual",
+    context: { provider: "Anthropic", message },
+    ...(err instanceof Error && { cause: err }),
+  });
+}
+
+/** Pull the human-readable message out of an Anthropic APIError body. */
+function extractApiMessage(err: InstanceType<typeof Anthropic.APIError>): string | undefined {
+  const body = (err as { error?: unknown }).error;
+  if (body && typeof body === "object") {
+    const inner = (body as { error?: { message?: string } }).error;
+    if (inner && typeof inner.message === "string") return inner.message;
+    const msg = (body as { message?: string }).message;
+    if (typeof msg === "string") return msg;
+  }
+  return undefined;
 }
 
 /**
