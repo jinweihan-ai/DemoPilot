@@ -32,6 +32,17 @@ export interface CinematographerConfig {
   rippleMs?: number;
   /** Selector resolution timeout. Default 10000. */
   selectorTimeoutMs?: number;
+  /**
+   * ms the faux dropdown overlay stays open before the cursor moves to
+   * the target option. Long enough for a viewer to scan the choices.
+   */
+  dropdownOpenMs?: number;
+  /**
+   * ms the dropdown stays visible AFTER the cursor lands on the chosen
+   * option (with that option highlighted) before it closes and the value
+   * commits. This is the "saw it click" beat.
+   */
+  dropdownPickMs?: number;
 }
 
 const DEFAULTS: Required<CinematographerConfig> = {
@@ -45,6 +56,12 @@ const DEFAULTS: Required<CinematographerConfig> = {
   postActionMs: 900,
   rippleMs: 350,
   selectorTimeoutMs: 10000,
+  // Dropdown stays open ~1.4s before the cursor starts traveling toward
+  // the chosen option — long enough to read 5-7 options.
+  dropdownOpenMs: 1400,
+  // Cursor pauses on the highlighted option for ~600ms before the
+  // dropdown closes and the value commits.
+  dropdownPickMs: 600,
 };
 
 export interface Cinematographer {
@@ -198,6 +215,46 @@ function buildCursorInjectorScript(config: Required<CinematographerConfig>): str
         .download-bar .label {
           color: #5F6368;
           flex: 0 0 auto;
+        }
+
+        /* === Faux native dropdown overlay === */
+        .dropdown {
+          position: fixed;
+          background: #FFFFFF;
+          border: 1px solid #B0B5BD;
+          border-radius: 6px;
+          box-shadow: 0 8px 24px rgba(0,0,0,0.18), 0 1px 3px rgba(0,0,0,0.06);
+          font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
+          font-size: 13px;
+          color: #202124;
+          padding: 4px 0;
+          z-index: 2147483645;
+          opacity: 0;
+          transform: translateY(-4px) scale(0.98);
+          transform-origin: top center;
+          transition: opacity 140ms ease-out, transform 140ms ease-out;
+          overflow: hidden;
+          box-sizing: border-box;
+        }
+        .dropdown.show {
+          opacity: 1;
+          transform: translateY(0) scale(1);
+        }
+        .dropdown .item {
+          padding: 7px 14px;
+          line-height: 18px;
+          white-space: nowrap;
+          overflow: hidden;
+          text-overflow: ellipsis;
+        }
+        .dropdown .item.highlight {
+          background: #1A73E8;
+          color: #FFFFFF;
+        }
+        .dropdown .ellipsis {
+          padding: 4px 14px;
+          color: #B0B5BD;
+          font-size: 11px;
         }
 
         /* === Cursor === */
@@ -387,11 +444,94 @@ function buildCursorInjectorScript(config: Required<CinematographerConfig>): str
         if (downloadFilename) downloadFilename.textContent = filename;
         if (downloadBar) {
           downloadBar.classList.add("show");
-          // Auto-hide after 4s. The orchestrator may also call hide explicitly.
           setTimeout(function () {
             if (downloadBar) downloadBar.classList.remove("show");
           }, 4000);
         }
+      },
+      // Render a faux native-dropdown overlay below the select. Shows up
+      // to ITEM_BUDGET options around the highlighted one, with the
+      // chosen value styled like the OS's hover-selected state.
+      // Returns the {x, y} viewport center of the highlighted item so
+      // the orchestrator can animate the cursor to it.
+      showDropdown(rect, options, highlightValue) {
+        const ITEM_BUDGET = 7;
+        const ITEM_HEIGHT = 32; // padding 7+7 + line-height 18 ≈ 32
+
+        if (window.__demopilotDropdown) {
+          window.__demopilotDropdown.remove();
+        }
+        const dd = document.createElement("div");
+        dd.className = "dropdown";
+
+        const idx = options.findIndex(function (o) { return o.value === highlightValue; });
+        const safeIdx = idx >= 0 ? idx : 0;
+        // Center the visible window on the highlighted option.
+        let start = Math.max(0, safeIdx - Math.floor(ITEM_BUDGET / 2));
+        let end = Math.min(options.length, start + ITEM_BUDGET);
+        if (end - start < ITEM_BUDGET) start = Math.max(0, end - ITEM_BUDGET);
+
+        const showStartEllipsis = start > 0;
+        const showEndEllipsis = end < options.length;
+
+        if (showStartEllipsis) {
+          const e = document.createElement("div");
+          e.className = "ellipsis";
+          e.textContent = "↑ " + start + " more";
+          dd.appendChild(e);
+        }
+
+        let highlightedItem = null;
+        for (let i = start; i < end; i++) {
+          const opt = options[i];
+          const item = document.createElement("div");
+          item.className = "item" + (opt.value === highlightValue ? " highlight" : "");
+          item.textContent = opt.text;
+          dd.appendChild(item);
+          if (opt.value === highlightValue) highlightedItem = item;
+        }
+
+        if (showEndEllipsis) {
+          const e = document.createElement("div");
+          e.className = "ellipsis";
+          e.textContent = "↓ " + (options.length - end) + " more";
+          dd.appendChild(e);
+        }
+
+        // Position below the select, matching its width.
+        dd.style.left = rect.x + "px";
+        dd.style.top = (rect.y + rect.height + 4) + "px";
+        dd.style.minWidth = rect.width + "px";
+
+        root.appendChild(dd);
+        window.__demopilotDropdown = dd;
+
+        // Force a layout flush before applying .show so the transition
+        // animates from initial to shown state.
+        // eslint-disable-next-line no-unused-expressions
+        dd.offsetHeight;
+        dd.classList.add("show");
+
+        // Compute the highlighted item's center.
+        if (highlightedItem) {
+          const itemRect = highlightedItem.getBoundingClientRect();
+          return {
+            x: Math.round(itemRect.left + itemRect.width / 2),
+            y: Math.round(itemRect.top + itemRect.height / 2),
+          };
+        }
+        return null;
+      },
+      hideDropdown() {
+        const dd = window.__demopilotDropdown;
+        if (!dd) return;
+        dd.classList.remove("show");
+        setTimeout(function () {
+          if (dd && dd.parentNode) dd.remove();
+          if (window.__demopilotDropdown === dd) {
+            window.__demopilotDropdown = null;
+          }
+        }, 160);
       },
     };
   }
@@ -545,6 +685,99 @@ class CinematographerImpl implements Cinematographer {
     value: string,
   ): Promise<void> {
     const locator = await this.locateAndAnimateTo(page, selector);
+
+    // Click ripple on the select to signal the "open" event.
+    const selectBox = await locator.boundingBox();
+    if (selectBox) {
+      const sx = Math.round(selectBox.x + selectBox.width / 2);
+      const sy = Math.round(selectBox.y + selectBox.height / 2);
+      await page.evaluate(
+        ({ x, y }) => {
+          const w = globalThis as unknown as {
+            __demopilotCursor: { ripple(x: number, y: number): void };
+          };
+          w.__demopilotCursor.ripple(x, y);
+        },
+        { x: sx, y: sy },
+      );
+    }
+
+    // Pull all <option> entries from the real select.
+    const options = await locator.evaluate((el) => {
+      const sel = el as HTMLSelectElement;
+      return Array.from(sel.options).map((o) => ({
+        value: o.value,
+        text: o.text,
+      }));
+    });
+
+    // Show the faux dropdown overlay below the select. It returns the
+    // viewport coordinates of the highlighted option so we can animate
+    // the cursor down to it.
+    const optionPos = (await page.evaluate(
+      ({ rect, options, highlightValue }) => {
+        const w = globalThis as unknown as {
+          __demopilotCursor: {
+            showDropdown(
+              rect: { x: number; y: number; width: number; height: number },
+              options: ReadonlyArray<{ value: string; text: string }>,
+              highlightValue: string,
+            ): { x: number; y: number } | null;
+          };
+        };
+        return w.__demopilotCursor.showDropdown(rect, options, highlightValue);
+      },
+      {
+        rect: selectBox ?? { x: 0, y: 0, width: 0, height: 0 },
+        options,
+        highlightValue: value,
+      },
+    )) as { x: number; y: number } | null;
+
+    // Beat 1: hold the dropdown open so the viewer can read the choices.
+    await page.waitForTimeout(this.config.dropdownOpenMs);
+
+    // Beat 2: cursor travels down to the chosen option.
+    if (optionPos) {
+      await page.evaluate(
+        ({ x, y, ms }) => {
+          const w = globalThis as unknown as {
+            __demopilotCursor: { animateTo(x: number, y: number, ms: number): void };
+          };
+          w.__demopilotCursor.animateTo(x, y, ms);
+        },
+        {
+          x: optionPos.x,
+          y: optionPos.y,
+          ms: this.config.cursorAnimationMs,
+        },
+      );
+      await page.waitForTimeout(this.config.cursorAnimationMs);
+      // Click ripple on the option, on the highlighted row.
+      await page.evaluate(
+        ({ x, y }) => {
+          const w = globalThis as unknown as {
+            __demopilotCursor: { ripple(x: number, y: number): void };
+          };
+          w.__demopilotCursor.ripple(x, y);
+        },
+        { x: optionPos.x, y: optionPos.y },
+      );
+    }
+
+    // Beat 3: linger on the picked option so the viewer registers it,
+    // THEN close the dropdown and commit the value.
+    await page.waitForTimeout(this.config.dropdownPickMs);
+
+    await page.evaluate(() => {
+      const w = globalThis as unknown as {
+        __demopilotCursor: { hideDropdown(): void };
+      };
+      w.__demopilotCursor.hideDropdown();
+    });
+
+    // Now actually commit the value to the underlying <select>. The
+    // page-side change event fires here.
     await locator.selectOption(value, { timeout: 5000 });
     await page.waitForTimeout(this.config.postActionMs);
   }
