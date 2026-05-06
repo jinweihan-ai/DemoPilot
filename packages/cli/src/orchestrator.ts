@@ -46,6 +46,12 @@ export interface RunRequest {
    * with its suggested filename. Set to `null` to ignore downloads.
    */
   downloadDir?: string | null;
+  /**
+   * Suppress live progress logging to stderr. Default: false (CLI mode
+   * shows logs). Daemon mode will set this true and report progress
+   * via SSE instead.
+   */
+  quiet?: boolean;
 }
 
 export interface RunResult {
@@ -73,6 +79,48 @@ const VIEWPORT_BY_FORMAT = {
   tiktok: { width: 405, height: 720 },
 } as const;
 
+/**
+ * Live progress logger. Writes to stderr (so it doesn't pollute stdout
+ * for any future piping use case) with a wall-clock-since-start prefix
+ * so the user can see where time is going. The orchestrator emits these
+ * at every meaningful phase boundary; by default ON in CLI mode, OFF in
+ * the (future) daemon mode where progress is reported via SSE instead.
+ */
+type LogFn = (msg: string) => void;
+
+function makeLogger(startMs: number, enabled: boolean): LogFn {
+  if (!enabled) return () => {};
+  return (msg: string) => {
+    const elapsed = ((Date.now() - startMs) / 1000).toFixed(1);
+    process.stderr.write(`[demopilot +${elapsed}s] ${msg}\n`);
+  };
+}
+
+function describeActionShort(action: Action): string {
+  switch (action.action) {
+    case "click":
+      return `click ${action.selector}`;
+    case "type":
+      return `type "${action.value.length > 20 ? action.value.slice(0, 20) + "…" : action.value}" into ${action.selector}`;
+    case "select":
+      return `select "${action.value}" from ${action.selector}`;
+    case "scroll":
+      return `scroll ${action.direction} ${action.amount}px`;
+    case "hover":
+      return `hover ${action.selector}`;
+    case "navigate":
+      return `navigate ${action.url}`;
+    case "wait":
+      return `wait ${action.ms}ms`;
+    case "key":
+      return `press ${action.key}`;
+    case "upload":
+      return `upload ${action.path.split("/").pop()}`;
+    case "done":
+      return "done";
+  }
+}
+
 export async function runDemo(request: RunRequest): Promise<RunResult> {
   const isAgentMode =
     !request.scriptedActions || request.scriptedActions.length === 0;
@@ -94,6 +142,7 @@ export async function runDemo(request: RunRequest): Promise<RunResult> {
   const profileDir = request.profileDir ?? DEFAULT_PROFILE_DIR;
   const viewport = VIEWPORT_BY_FORMAT[request.format];
   const startedAt = Date.now();
+  const log = makeLogger(startedAt, !request.quiet);
 
   await mkdir(profileDir, { recursive: true });
   await mkdir(dirname(resolve(request.outputPath)), { recursive: true });
@@ -106,6 +155,8 @@ export async function runDemo(request: RunRequest): Promise<RunResult> {
   let context: BrowserContext | null = null;
 
   try {
+    log(`launching Chrome with profile ${profileDir}…`);
+    const launchStart = Date.now();
     // Use launchPersistentContext so the dedicated profile owns its own
     // session lifecycle (cookies, localStorage). Headed mode is the v1
     // default per design — user sees the demo running. headless is also
@@ -122,6 +173,8 @@ export async function runDemo(request: RunRequest): Promise<RunResult> {
       ],
       ignoreDefaultArgs: ["--enable-automation"],
     });
+
+    log(`Chrome ready (${((Date.now() - launchStart) / 1000).toFixed(1)}s)`);
 
     // Hide the navigator.webdriver flag for basic stealth (eng review 1A
     // stealth config; full stealth plugin is TODO #2).
@@ -189,6 +242,8 @@ export async function runDemo(request: RunRequest): Promise<RunResult> {
     let modelId = "";
 
     if (isAgentMode) {
+      log(`navigating to ${request.startUrl as string}…`);
+      const navStart = Date.now();
       // Navigate to the starting URL first. The LLM agent loop takes over
       // from there.
       await cinematographer.perform(page, {
@@ -196,12 +251,16 @@ export async function runDemo(request: RunRequest): Promise<RunResult> {
         url: request.startUrl as string,
         intent: `Open ${new URL(request.startUrl as string).hostname}`,
       });
+      log(`navigated (${((Date.now() - navStart) / 1000).toFixed(1)}s)`);
 
       const history: Array<{ action: Action; success: boolean; error?: string }> = [];
       let consecutiveFailures = 0;
       const MAX_CONSECUTIVE_FAILURES = 3;
 
       for (let step = 0; step < maxSteps; step++) {
+        log(`step ${step + 1}/${maxSteps} — thinking…`);
+        const turnStart = Date.now();
+
         // Capture page state for the LLM.
         const screenshotBuf = await page.screenshot({ type: "png", fullPage: false });
         const screenshotBase64 = screenshotBuf.toString("base64");
@@ -216,12 +275,24 @@ export async function runDemo(request: RunRequest): Promise<RunResult> {
           stepIndex: step,
           maxSteps,
         });
+        const llmMs = Date.now() - turnStart;
         totalInput += response.usage.inputTokens;
         totalOutput += response.usage.outputTokens;
         modelId = response.modelId;
 
+        log(
+          `step ${step + 1}/${maxSteps} → ${describeActionShort(response.action)} ` +
+            `(LLM: ${(llmMs / 1000).toFixed(1)}s, ${response.usage.inputTokens}+${response.usage.outputTokens} tok)` +
+            (response.action.intent ? `\n              "${response.action.intent}"` : ""),
+        );
+
         try {
+          const performStart = Date.now();
           await cinematographer.perform(page, response.action);
+          log(
+            `step ${step + 1}/${maxSteps} ✓ ` +
+              `(action ${((Date.now() - performStart) / 1000).toFixed(1)}s)`,
+          );
           history.push({ action: response.action, success: true });
           consecutiveFailures = 0;
           if (response.action.action === "done") break;
@@ -233,6 +304,9 @@ export async function runDemo(request: RunRequest): Promise<RunResult> {
               err.code === "PLAYWRIGHT_TIMEOUT")
           ) {
             consecutiveFailures++;
+            log(
+              `step ${step + 1}/${maxSteps} ✗ ${err.userMessage} (failures in a row: ${consecutiveFailures}/${MAX_CONSECUTIVE_FAILURES})`,
+            );
             history.push({
               action: response.action,
               success: false,
@@ -253,12 +327,20 @@ export async function runDemo(request: RunRequest): Promise<RunResult> {
         }
       }
     } else {
-      for (const action of request.scriptedActions as ReadonlyArray<Action>) {
+      const scripted = request.scriptedActions as ReadonlyArray<Action>;
+      for (let i = 0; i < scripted.length; i++) {
+        const action = scripted[i] as Action;
+        log(`step ${i + 1}/${scripted.length} → ${describeActionShort(action)}`);
+        const performStart = Date.now();
         await cinematographer.perform(page, action);
+        log(
+          `step ${i + 1}/${scripted.length} ✓ (${((Date.now() - performStart) / 1000).toFixed(1)}s)`,
+        );
         if (action.action === "done") break;
       }
     }
 
+    log("closing browser + flushing recorded video…");
     // Closing the context flushes the video to disk.
     await context.close();
     context = null;
@@ -289,12 +371,15 @@ export async function runDemo(request: RunRequest): Promise<RunResult> {
       const { rename } = await import("node:fs/promises");
       await rename(webmPath, finalPath);
     } else {
+      log("encoding mp4 + burning captions via ffmpeg…");
+      const ffStart = Date.now();
       await encodeVideo({
         webmPath,
         mp4Path: finalPath,
         timeline,
         format: request.format,
       });
+      log(`ffmpeg done (${((Date.now() - ffStart) / 1000).toFixed(1)}s)`);
       // Clean up the source webm now that we have the mp4.
       await rm(webmPath, { force: true }).catch(() => {});
     }

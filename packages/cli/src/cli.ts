@@ -123,15 +123,11 @@ program
   });
 
 function reportResult(result: RunResult): void {
+  // The orchestrator streams per-action lines live. This is just the
+  // wrap-up summary printed AFTER the run.
   console.log(
-    `[demopilot] done in ${result.durationSeconds.toFixed(1)}s → ${result.videoPath}`,
+    `\n[demopilot] done in ${result.durationSeconds.toFixed(1)}s → ${result.videoPath}`,
   );
-  for (const t of result.timeline) {
-    const ms = (t.endMs - t.startMs).toFixed(0);
-    const label = describeAction(t.action);
-    const mark = t.success ? "✓" : "✗";
-    console.log(`  ${mark} ${label} (${ms}ms)`);
-  }
   for (const d of result.downloads) {
     console.log(`  ↓ saved ${d.filename} → ${d.savedTo}`);
   }
@@ -140,31 +136,6 @@ function reportResult(result: RunResult): void {
     console.log(
       `  $ ${formatCost(usd)} • ${inputTokens} in / ${outputTokens} out tokens • ${modelId}`,
     );
-  }
-}
-
-function describeAction(action: import("demopilot-shared").Action): string {
-  switch (action.action) {
-    case "click":
-      return `click ${action.selector}`;
-    case "type":
-      return `type "${action.value}" into ${action.selector}`;
-    case "scroll":
-      return `scroll ${action.direction} ${action.amount}px`;
-    case "hover":
-      return `hover ${action.selector}`;
-    case "navigate":
-      return `navigate ${action.url}`;
-    case "wait":
-      return `wait ${action.ms}ms`;
-    case "select":
-      return `select ${action.value} in ${action.selector}`;
-    case "key":
-      return `press ${action.key}`;
-    case "upload":
-      return `upload ${action.path} via ${action.selector}`;
-    case "done":
-      return "done";
   }
 }
 
