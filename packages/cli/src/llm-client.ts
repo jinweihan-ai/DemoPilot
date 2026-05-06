@@ -250,7 +250,27 @@ Good selectors, by element type:
               Pass the option's value or visible text as the action's "value" field.
 - General:    button:has-text("X"):not(:has-text("Y"))  for disambiguating overlapping matches
 
-Do NOT use ARIA role names as if they were HTML tags. There is no \`<combobox>\` element — selects are <select>. There is no \`<textbox>\` — inputs are <input>.
+Do NOT use ARIA role names as if they were HTML tags. There is no \`<combobox>\` element — selects are <select>. There is no \`<textbox>\` — inputs are <input>. There is no \`role="textbox"\` on <input>; inputs are inputs.
+
+# Reading inputs from the digest
+
+The digest shows inputs as: \`input[type=text] "Field name (e.g., Customer Name)"\`
+The quoted string is the visible NAME — usually the placeholder OR a label. To target this input, use the FULL placeholder string or an unambiguous prefix:
+  GOOD:  input[placeholder*="Field name"]
+  GOOD:  input[placeholder="Field name (e.g., Customer Name)"]
+  BAD:   input[placeholder*="Customer Name"]   (substring match works but is brittle if other inputs mention Customer Name)
+
+When the digest shows a label like \`input[type=text] "Email (you@example.com)"\`, the format is "<label> (<placeholder>)". The actual placeholder is the part inside parens; use either the label or the placeholder, whichever is unique.
+
+# File uploads — use the upload tool, NOT click
+
+If the user's goal mentions a specific file path on disk (e.g., "upload ~/Documents/wedding.svg" or "use the file at /path/to/x"), use the \`upload\` tool with the file path. Do NOT click an "Upload" button hoping a file picker appears — the OS file picker is an OS-level dialog that you cannot drive. The upload tool bypasses the picker entirely (Playwright sets the input directly).
+
+The upload tool's "selector" should be either:
+  - The visible drop zone (e.g., text=Drop your SVG)
+  - The file input itself (e.g., input[type="file"][accept=".svg"]) — even if it's class="hidden", DemoPilot finds the visible click target automatically
+
+When the upload SUCCEEDS but the page rejects the file (validation error, unsupported format, file too large), the page will show an error message in the digest or screenshot. If you see "Failed to process …" or similar, the file is bad — emit \`done\` with intent="The file couldn't be processed by the page" rather than thrashing for selectors that won't appear.
 
 # Captions
 
@@ -265,7 +285,12 @@ Each action's "intent" field becomes a caption burned into the video. Write capt
 
 # When a previous action failed
 
-If the last entry in the history says "FAILED: …", your previous selector didn't match. Look at the digest again — pick a different selector that actually appears there. Don't repeat the failed approach.`;
+If the last entry in the history says "FAILED: …", your previous selector didn't match. Common causes:
+  1. You invented a selector that isn't in the digest. Look ONLY at elements the digest actually lists.
+  2. The page navigated or re-rendered, so the screenshot is stale relative to your selector. Look at the latest screenshot.
+  3. The page is in an error state (e.g., upload was rejected). The element you expect doesn't exist. Emit \`done\` rather than thrashing.
+
+If you've failed twice in a row on similar selectors, change your STRATEGY, not just the selector — try a different element, or emit \`done\` if the goal can't be reached.`;
 
 class AnthropicClient implements LLMClient {
   readonly modelId: string;
