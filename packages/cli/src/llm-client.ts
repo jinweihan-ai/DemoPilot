@@ -544,6 +544,15 @@ class AnthropicClient implements LLMClient {
         response = await this.anthropic.messages.create({
           model: this.modelId,
           max_tokens: 1024,
+          // temperature=0 makes the action sequence + intent text
+          // close to deterministic across runs of the same goal —
+          // critical for `record` since users iterate on script
+          // narrative and don't want each re-record to produce a
+          // structurally different demo. (Doesn't fully eliminate
+          // variance — page state, screenshot encoding, and tool-
+          // result content shift across runs — but removes the
+          // single biggest source.)
+          temperature: 0,
           system: SYSTEM_PROMPT,
           tools: toolsThisCall as unknown as Anthropic.Messages.Tool[],
           tool_choice: { type: "any" },

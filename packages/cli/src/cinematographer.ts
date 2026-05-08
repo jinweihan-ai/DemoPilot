@@ -142,6 +142,27 @@ function buildCursorInjectorScript(config: Required<CinematographerConfig>): str
 
   function install(parent) {
     if (window.__demopilotCursor) return;
+
+    // Push the page's content down by the chrome bar's height so the
+    // bar sits ABOVE the page instead of OVER it. The chrome bar
+    // overlay (in shadow DOM below) is position:fixed at top:0 with
+    // height 38px; adding padding-top of the same amount on the
+    // <html> element offsets the page's content. Body, fixed
+    // descendants of html, and viewport-relative units (vh) are NOT
+    // affected by html's padding — only normal-flow content inside
+    // <body> shifts. Most SaaS pages don't have viewport-fixed top
+    // elements, so this works cleanly. (For pages with sticky/fixed
+    // headers, the overlay still covers them — accepted limitation.)
+    function offsetPageForChromeBar() {
+      if (document.getElementById("__demopilot_page_offset")) return;
+      const style = document.createElement("style");
+      style.id = "__demopilot_page_offset";
+      style.textContent =
+        "html { padding-top: 38px !important; box-sizing: border-box !important; }";
+      (document.head || document.documentElement).appendChild(style);
+    }
+    offsetPageForChromeBar();
+
     const host = document.createElement("div");
     host.id = "__demopilot_overlay_host";
     host.style.cssText = "position:fixed;top:0;left:0;width:0;height:0;pointer-events:none;z-index:2147483647";
