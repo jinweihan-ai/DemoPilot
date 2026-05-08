@@ -120,6 +120,18 @@ program
     "--viewport <WxH>",
     "explicit recording viewport (e.g. 900x720). Default: 1280x720, with auto-probe shrinking for --format tiktok when the page has side whitespace",
   )
+  .option(
+    "--voiceover",
+    "generate a TTS voiceover from each action's intent (macOS `say`, free + offline). Each caption is read aloud at the action's start time and mixed into the audio track.",
+  )
+  .option(
+    "--voice <name>",
+    "voice for --voiceover (e.g. Allison, Samantha, Daniel). Default: system default. List installed voices: `say -v ?`",
+  )
+  .option(
+    "--voice-rate <wpm>",
+    "speaking rate in words per minute. Default 175. Try 150 for slower, 200 for faster.",
+  )
   .action(
     async (opts: {
       script: string;
@@ -130,6 +142,9 @@ program
       music?: string;
       trim?: string;
       viewport?: string;
+      voiceover?: boolean;
+      voice?: string;
+      voiceRate?: string;
     }) => {
       try {
         const viewportOverride = parseViewport(opts.viewport);
@@ -148,6 +163,11 @@ program
           ...(opts.music !== undefined && { musicPath: opts.music }),
           ...(opts.trim !== undefined && { trimStartMs: Number(opts.trim) }),
           ...(viewportOverride && { viewportOverride }),
+          ...(opts.voiceover && { voiceover: true }),
+          ...(opts.voice !== undefined && { voice: opts.voice }),
+          ...(opts.voiceRate !== undefined && {
+            voiceRate: Number(opts.voiceRate),
+          }),
         });
         reportRun(result);
       } catch (err) {

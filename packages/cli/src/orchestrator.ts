@@ -69,6 +69,16 @@ export interface RunRequest {
    */
   musicPath?: string;
   /**
+   * Generate a TTS voiceover for each caption (using macOS `say`) and
+   * mix it into the audio track. Each action's `intent` is read aloud
+   * at the action's start time.
+   */
+  voiceover?: boolean;
+  /** Voice name for `say` (e.g. "Allison", "Samantha"). Default: system default. */
+  voice?: string;
+  /** Speaking rate in WPM. Default 175 (`say` default). */
+  voiceRate?: number;
+  /**
    * Explicit recording viewport. Overrides the format default AND
    * disables the auto-probe content-width detection. Use when you
    * know the right size for the page (e.g. `{ width: 900, height: 720 }`
@@ -518,6 +528,15 @@ export async function runDemo(request: RunRequest): Promise<RunResult> {
       if (computedTrim > 0) {
         log(`auto-trim ${(computedTrim / 1000).toFixed(1)}s of dead air from start`);
       }
+      if (request.voiceover) {
+        const voiceCount = timeline.filter(
+          (t) =>
+            t.action.intent !== undefined &&
+            t.action.intent.length > 0 &&
+            t.action.action !== "done",
+        ).length;
+        log(`generating TTS voiceover for ${voiceCount} captions…`);
+      }
       log("encoding mp4 + burning captions via ffmpeg…");
       const ffStart = Date.now();
       await encodeVideo({
@@ -527,6 +546,9 @@ export async function runDemo(request: RunRequest): Promise<RunResult> {
         format: request.format,
         trimStartMs: computedTrim,
         ...(request.musicPath !== undefined && { musicPath: request.musicPath }),
+        ...(request.voiceover !== undefined && { voiceover: request.voiceover }),
+        ...(request.voice !== undefined && { voice: request.voice }),
+        ...(request.voiceRate !== undefined && { voiceRate: request.voiceRate }),
       });
       log(`ffmpeg done (${((Date.now() - ffStart) / 1000).toFixed(1)}s)`);
       // Clean up the source webm now that we have the mp4.

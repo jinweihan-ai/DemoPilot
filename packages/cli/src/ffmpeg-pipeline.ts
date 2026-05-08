@@ -11,8 +11,11 @@
 //   3. drawtext filter chain — one drawtext per caption, gated by enable= expr
 //   4. Output: H.264 mp4, yuv420p (broad compat), pinned bitrate per format
 
+import { randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
-import { stat } from "node:fs/promises";
+import { rm, stat } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import ffmpegStatic from "ffmpeg-static";
 import type { ActionTiming } from "demopilot-shared";
 import { Errors, DemoPilotError } from "demopilot-shared";
@@ -55,6 +58,22 @@ export interface EncodeRequest {
   musicPath?: string | null;
   /** Music volume multiplier. Default 0.15 (-16dB). */
   musicVolume?: number;
+  /**
+   * Generate a TTS voiceover for each caption and mix into the audio
+   * track. The voice reads each action's `intent` text at the action's
+   * start time. Uses macOS `say` (built-in, offline, free). On other
+   * platforms this is a no-op with a log warning.
+   */
+  voiceover?: boolean;
+  /**
+   * Voice name for `say` (e.g. "Allison", "Ava", "Samantha", "Daniel").
+   * Default: system default. Run `say -v ?` to list installed voices.
+   */
+  voice?: string;
+  /** Voice volume multiplier. Default 1.0 (relative to music's 0.15). */
+  voiceVolume?: number;
+  /** Speaking rate in WPM (words per minute). Default 175 (`say` default). */
+  voiceRate?: number;
 }
 
 export interface EncodeResult {
@@ -259,30 +278,69 @@ export async function encodeVideo(req: EncodeRequest): Promise<EncodeResult> {
   }
   args.push("-i", req.webmPath);
 
-  // Optional music input (becomes input #1). `-stream_loop -1` makes
-  // ffmpeg loop the file indefinitely. We rely on the output `-t` flag
-  // (below) — NOT `-shortest` — to terminate the mux. `-shortest` is
-  // unreliable when one input is an infinite loop and can hang ffmpeg
-  // forever, producing a multi-GB partial file.
+  // === Audio inputs ===
+  // Voiceover tracks come BEFORE music (so their input indices are
+  // contiguous from #1). Each voice clip has a known startMs (action's
+  // start time, post-trim). Music is the last audio input.
+  const voiceTracks = req.voiceover
+    ? await generateVoiceTracks(req.timeline, trimStartMs, req)
+    : [];
+  for (const v of voiceTracks) {
+    args.push("-i", v.path);
+  }
+
+  // Optional music input. `-stream_loop -1` makes ffmpeg loop the
+  // file indefinitely. We rely on the output `-t` flag (below) — NOT
+  // `-shortest` — to terminate the mux. `-shortest` is unreliable
+  // when one input is an infinite loop and can hang ffmpeg forever.
   const hasMusic = !!req.musicPath;
+  const musicInputIndex = 1 + voiceTracks.length;
   if (hasMusic) {
     args.push("-stream_loop", "-1");
     args.push("-i", req.musicPath as string);
   }
 
-  // Filter graph
-  if (hasMusic) {
-    const musicVolume = req.musicVolume ?? 0.15;
-    // Smooth fade-out 1.5s before the end. We know the exact duration
-    // from the upfront probe, so we can place the fade precisely.
-    const fadeOutDur = 1.5;
-    const fadeOutStart = Math.max(0, targetDuration - fadeOutDur).toFixed(3);
-    const audioFilter = [
-      `[1:a]volume=${musicVolume}`,
-      `afade=t=in:st=0:d=1.5`,
-      `afade=t=out:st=${fadeOutStart}:d=${fadeOutDur}`,
-      `aformat=channel_layouts=stereo[a]`,
-    ].join(",");
+  // === Audio filter graph ===
+  const hasAudio = voiceTracks.length > 0 || hasMusic;
+  if (hasAudio) {
+    const audioChains: string[] = [];
+    const mixLabels: string[] = [];
+
+    // Voiceover: each clip is one ffmpeg input. Delay it to its
+    // start time, normalize to stereo. We don't trim — if a caption
+    // runs longer than its action window the voice carries into the
+    // next action, which usually sounds fine since captions describe
+    // the upcoming action.
+    voiceTracks.forEach((v, i) => {
+      const inputIdx = 1 + i;
+      const label = `vo${i}`;
+      audioChains.push(
+        `[${inputIdx}:a]adelay=${v.startMs}|${v.startMs},aformat=channel_layouts=stereo,volume=${(req.voiceVolume ?? 1.0).toFixed(2)}[${label}]`,
+      );
+      mixLabels.push(label);
+    });
+
+    // Music: low volume, fade in 1.5s, fade out 1.5s before end.
+    if (hasMusic) {
+      const musicVolume = req.musicVolume ?? 0.15;
+      const fadeOutDur = 1.5;
+      const fadeOutStart = Math.max(0, targetDuration - fadeOutDur).toFixed(3);
+      audioChains.push(
+        `[${musicInputIndex}:a]volume=${musicVolume},afade=t=in:st=0:d=1.5,afade=t=out:st=${fadeOutStart}:d=${fadeOutDur},aformat=channel_layouts=stereo[music]`,
+      );
+      mixLabels.push("music");
+    }
+
+    // Mix everything down to [a]. normalize=0 prevents amix from
+    // auto-attenuating when there are many inputs (which would make
+    // single-voice moments quiet). duration=longest keeps audio
+    // running until the longest stream ends; the output -t cap
+    // truncates it cleanly.
+    const audioFilter =
+      mixLabels.length === 1
+        ? `${audioChains[0]!.replace(`[${mixLabels[0]}]`, "[a]")}`
+        : `${audioChains.join(";")};[${mixLabels.join("][")}]amix=inputs=${mixLabels.length}:duration=longest:normalize=0[a]`;
+
     const filterComplex = `[0:v]${videoFilter}[v];${audioFilter}`;
     args.push("-filter_complex", filterComplex);
     args.push("-map", "[v]", "-map", "[a]");
@@ -307,12 +365,19 @@ export async function encodeVideo(req: EncodeRequest): Promise<EncodeResult> {
     "-r", "30",
     "-movflags", "+faststart",
   );
-  if (hasMusic) {
+  if (hasAudio) {
     args.push("-c:a", "aac", "-b:a", "128k");
   }
   args.push(req.mp4Path);
 
-  await runFfmpeg(ffmpegStatic, args);
+  try {
+    await runFfmpeg(ffmpegStatic, args);
+  } finally {
+    // Best-effort cleanup of voiceover tempfiles.
+    for (const v of voiceTracks) {
+      await rm(v.path, { force: true }).catch(() => {});
+    }
+  }
 
   const fileStat = await stat(req.mp4Path);
   const duration = await probeDuration(ffmpegStatic, req.mp4Path);
@@ -388,6 +453,80 @@ async function dumpFfmpegArgs(
   } catch {
     // best-effort
   }
+}
+
+/** A generated voiceover clip + the time it should start (post-trim). */
+interface VoiceTrack {
+  path: string;
+  startMs: number;
+}
+
+/**
+ * Generate one TTS voiceover clip per non-empty caption via macOS
+ * `say`. Each clip is an AIFF file under tmpdir(); cleanup happens in
+ * encodeVideo's finally block.
+ *
+ * Voice and rate come from the caller (via EncodeRequest). Captions
+ * with empty intent are skipped — those are typically `wait` and
+ * `done` actions that don't need narration.
+ *
+ * On non-macOS platforms `say` doesn't exist; we surface a clear
+ * error rather than silently producing a video without voiceover.
+ */
+async function generateVoiceTracks(
+  timeline: ReadonlyArray<ActionTiming>,
+  trimStartMs: number,
+  req: EncodeRequest,
+): Promise<VoiceTrack[]> {
+  const tracks: VoiceTrack[] = [];
+  for (const t of timeline) {
+    const text = captionFor(t);
+    if (!text) continue;
+    const startMs = Math.max(0, t.startMs - trimStartMs);
+    const path = join(tmpdir(), `demopilot-voice-${randomBytes(6).toString("hex")}.aiff`);
+    try {
+      await runSay(text, path, req.voice, req.voiceRate);
+    } catch (err) {
+      // Cleanup any tracks already generated, then bail.
+      for (const v of tracks) await rm(v.path, { force: true }).catch(() => {});
+      throw new DemoPilotError({
+        code: "FFMPEG_FAILED",
+        userMessage:
+          "Voiceover generation failed. macOS `say` command is required " +
+          "for --voiceover. On non-macOS platforms, omit the flag.",
+        retryHint: "manual",
+        context: { failedText: text },
+        cause: err instanceof Error ? err : undefined,
+      });
+    }
+    tracks.push({ path, startMs });
+  }
+  return tracks;
+}
+
+/** Run `say` to generate one AIFF for one caption. */
+function runSay(
+  text: string,
+  outPath: string,
+  voice: string | undefined,
+  rate: number | undefined,
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const args = ["-o", outPath];
+    if (voice) args.push("-v", voice);
+    if (rate) args.push("-r", String(rate));
+    args.push(text);
+    const proc = spawn("say", args, { stdio: ["ignore", "ignore", "pipe"] });
+    let stderr = "";
+    proc.stderr.on("data", (c: Buffer) => {
+      stderr += c.toString();
+    });
+    proc.on("error", (err) => reject(err));
+    proc.on("close", (code) => {
+      if (code === 0) resolve();
+      else reject(new Error(`say exited ${code}: ${stderr.trim()}`));
+    });
+  });
 }
 
 /** Get duration of a media file via ffmpeg stderr parsing. */
