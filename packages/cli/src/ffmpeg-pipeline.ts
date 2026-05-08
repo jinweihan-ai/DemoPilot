@@ -13,7 +13,7 @@
 
 import { randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
-import { rm, stat } from "node:fs/promises";
+import { rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import ffmpegStatic from "ffmpeg-static";
@@ -60,20 +60,38 @@ export interface EncodeRequest {
   musicVolume?: number;
   /**
    * Generate a TTS voiceover for each caption and mix into the audio
-   * track. The voice reads each action's `intent` text at the action's
-   * start time. Uses macOS `say` (built-in, offline, free). On other
-   * platforms this is a no-op with a log warning.
+   * track. The voice reads each action's `intent` text at the
+   * action's start time.
    */
   voiceover?: boolean;
   /**
-   * Voice name for `say` (e.g. "Allison", "Ava", "Samantha", "Daniel").
-   * Default: system default. Run `say -v ?` to list installed voices.
+   * TTS provider:
+   *   "say"    — macOS built-in `say` command. Free, offline,
+   *              decent quality. Premium voices like "Ava (Premium)"
+   *              are nearly human-quality once downloaded via
+   *              System Settings → Accessibility → Spoken Content.
+   *   "openai" — OpenAI TTS API. Cross-platform, ~$0.02/demo.
+   *              Voices: alloy, echo, fable, onyx, nova, shimmer.
+   *              Requires OPENAI_API_KEY env var.
+   * Default: "say".
+   */
+  voiceProvider?: "say" | "openai";
+  /**
+   * Voice name. For provider=say: e.g. "Allison", "Ava (Premium)".
+   * For provider=openai: one of alloy/echo/fable/onyx/nova/shimmer.
+   * Default: system default for say, "nova" for openai.
    */
   voice?: string;
   /** Voice volume multiplier. Default 1.0 (relative to music's 0.15). */
   voiceVolume?: number;
-  /** Speaking rate in WPM (words per minute). Default 175 (`say` default). */
+  /** Speaking rate in WPM (words per minute). `say` only. Default 175. */
   voiceRate?: number;
+  /**
+   * Use OpenAI's higher-quality `tts-1-hd` model instead of `tts-1`.
+   * Slower (~2× generation time) and ~2× cost ($30 vs $15 per 1M chars).
+   * Only relevant when voiceProvider="openai".
+   */
+  voiceHd?: boolean;
 }
 
 export interface EncodeResult {
@@ -525,25 +543,48 @@ async function generateVoiceTracks(
   req: EncodeRequest,
   ffmpegBin: string,
 ): Promise<VoiceTrack[]> {
+  const provider = req.voiceProvider ?? "say";
+  // Pre-flight: openai requires an API key. Fail fast with a clear
+  // message rather than crashing on the first per-caption fetch.
+  if (provider === "openai" && !process.env["OPENAI_API_KEY"]) {
+    throw new DemoPilotError({
+      code: "FFMPEG_FAILED",
+      userMessage:
+        "OPENAI_API_KEY is not set. Either export it or use --voice-provider say.",
+      retryHint: "manual",
+    });
+  }
+  const fileExt = provider === "openai" ? "mp3" : "aiff";
+
   const tracks: VoiceTrack[] = [];
   for (let i = 0; i < timeline.length; i++) {
     const t = timeline[i]!;
     const text = captionFor(t);
     if (!text) continue;
     const startMs = Math.max(0, t.startMs - trimStartMs);
-    const path = join(tmpdir(), `demopilot-voice-${randomBytes(6).toString("hex")}.aiff`);
+    const path = join(
+      tmpdir(),
+      `demopilot-voice-${randomBytes(6).toString("hex")}.${fileExt}`,
+    );
     try {
-      await runSay(text, path, req.voice, req.voiceRate);
+      if (provider === "openai") {
+        await runOpenAITTS(text, path, validateOpenAIVoice(req.voice), !!req.voiceHd);
+      } else {
+        await runSay(text, path, req.voice, req.voiceRate);
+      }
     } catch (err) {
       // Cleanup any tracks already generated, then bail.
       for (const v of tracks) await rm(v.path, { force: true }).catch(() => {});
       throw new DemoPilotError({
         code: "FFMPEG_FAILED",
         userMessage:
-          "Voiceover generation failed. macOS `say` command is required " +
-          "for --voiceover. On non-macOS platforms, omit the flag.",
+          provider === "openai"
+            ? `OpenAI TTS failed: ${(err as Error).message}`
+            : "Voiceover generation failed. macOS `say` command is required " +
+              "for --voice-provider say. Try --voice-provider openai (cross-platform) " +
+              "or omit the flag.",
         retryHint: "manual",
-        context: { failedText: text },
+        context: { failedText: text, provider },
         cause: err instanceof Error ? err : undefined,
       });
     }
@@ -756,6 +797,62 @@ function runSay(
       else reject(new Error(`say exited ${code}: ${stderr.trim()}`));
     });
   });
+}
+
+/** OpenAI TTS valid voice names. Other inputs are rejected upfront. */
+const OPENAI_VOICES = [
+  "alloy",
+  "echo",
+  "fable",
+  "onyx",
+  "nova",
+  "shimmer",
+] as const;
+
+function validateOpenAIVoice(v: string | undefined): string {
+  if (!v) return "nova"; // good default for narration
+  if ((OPENAI_VOICES as readonly string[]).includes(v)) return v;
+  throw new Error(
+    `Invalid OpenAI voice "${v}". Must be one of: ${OPENAI_VOICES.join(", ")}.`,
+  );
+}
+
+/**
+ * Generate one MP3 from OpenAI's text-to-speech endpoint. Uses the
+ * fetch global (Node 18+). The MP3 file is written directly to
+ * outPath; ffmpeg can ingest it like any other audio input.
+ */
+async function runOpenAITTS(
+  text: string,
+  outPath: string,
+  voice: string,
+  hd: boolean,
+): Promise<void> {
+  const apiKey = process.env["OPENAI_API_KEY"];
+  if (!apiKey) {
+    throw new Error("OPENAI_API_KEY is not set in the environment.");
+  }
+  const response = await fetch("https://api.openai.com/v1/audio/speech", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      model: hd ? "tts-1-hd" : "tts-1",
+      voice,
+      input: text,
+      response_format: "mp3",
+    }),
+  });
+  if (!response.ok) {
+    const errText = await response.text().catch(() => "(no body)");
+    throw new Error(
+      `OpenAI TTS API ${response.status}: ${errText.slice(0, 300)}`,
+    );
+  }
+  const buffer = Buffer.from(await response.arrayBuffer());
+  await writeFile(outPath, buffer);
 }
 
 /** Get duration of a media file via ffmpeg stderr parsing. */

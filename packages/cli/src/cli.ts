@@ -122,15 +122,23 @@ program
   )
   .option(
     "--voiceover",
-    "generate a TTS voiceover from each action's intent (macOS `say`, free + offline). Each caption is read aloud at the action's start time and mixed into the audio track.",
+    "generate a TTS voiceover from each action's intent. Each caption is read aloud at the action's start time and mixed into the audio track. Default provider is macOS `say`; use --voice-provider openai for higher quality.",
+  )
+  .option(
+    "--voice-provider <name>",
+    "say (macOS, free, offline) | openai (cloud, ~$0.02/demo, cross-platform). Default: say.",
   )
   .option(
     "--voice <name>",
-    "voice for --voiceover (e.g. Allison, Samantha, Daniel). Default: system default. List installed voices: `say -v ?`",
+    "for say: e.g. \"Allison\", \"Ava (Premium)\" — list with `say -v '?'`. for openai: alloy/echo/fable/onyx/nova/shimmer (default: nova).",
   )
   .option(
     "--voice-rate <wpm>",
-    "speaking rate in words per minute. Default 175. Try 150 for slower, 200 for faster.",
+    "(say only) speaking rate in words per minute. Default 175.",
+  )
+  .option(
+    "--voice-hd",
+    "(openai only) use the higher-quality tts-1-hd model. ~2× cost, ~2× generation time, noticeably warmer voice.",
   )
   .action(
     async (opts: {
@@ -143,8 +151,10 @@ program
       trim?: string;
       viewport?: string;
       voiceover?: boolean;
+      voiceProvider?: string;
       voice?: string;
       voiceRate?: string;
+      voiceHd?: boolean;
     }) => {
       try {
         const viewportOverride = parseViewport(opts.viewport);
@@ -164,10 +174,14 @@ program
           ...(opts.trim !== undefined && { trimStartMs: Number(opts.trim) }),
           ...(viewportOverride && { viewportOverride }),
           ...(opts.voiceover && { voiceover: true }),
+          ...(opts.voiceProvider !== undefined && {
+            voiceProvider: validateVoiceProvider(opts.voiceProvider),
+          }),
           ...(opts.voice !== undefined && { voice: opts.voice }),
           ...(opts.voiceRate !== undefined && {
             voiceRate: Number(opts.voiceRate),
           }),
+          ...(opts.voiceHd && { voiceHd: true }),
         });
         reportRun(result);
       } catch (err) {
@@ -252,6 +266,15 @@ async function resolveSourceRoot(
     process.exit(2);
   }
   return abs;
+}
+
+/** Narrow string → "say" | "openai" with a clean error message. */
+function validateVoiceProvider(raw: string): "say" | "openai" {
+  if (raw === "say" || raw === "openai") return raw;
+  console.error(
+    `[demopilot] --voice-provider must be "say" or "openai". Got: ${raw}`,
+  );
+  process.exit(2);
 }
 
 function reportRecord(result: RecordResult): void {

@@ -69,15 +69,29 @@ export interface RunRequest {
    */
   musicPath?: string;
   /**
-   * Generate a TTS voiceover for each caption (using macOS `say`) and
-   * mix it into the audio track. Each action's `intent` is read aloud
-   * at the action's start time.
+   * Generate a TTS voiceover for each caption and mix into the audio
+   * track. Each action's `intent` is read aloud at the action's
+   * start time.
    */
   voiceover?: boolean;
-  /** Voice name for `say` (e.g. "Allison", "Samantha"). Default: system default. */
+  /**
+   * TTS provider:
+   *   "say"    — macOS `say` (free, offline). Try Premium voices like
+   *              "Ava (Premium)" for near-human quality.
+   *   "openai" — OpenAI TTS API (cross-platform, ~$0.02/demo).
+   *              Requires OPENAI_API_KEY.
+   * Default: "say".
+   */
+  voiceProvider?: "say" | "openai";
+  /**
+   * Voice name. For `say`: e.g. "Allison", "Ava (Premium)".
+   * For openai: alloy / echo / fable / onyx / nova / shimmer.
+   */
   voice?: string;
-  /** Speaking rate in WPM. Default 175 (`say` default). */
+  /** Speaking rate in WPM. `say` only. Default 175. */
   voiceRate?: number;
+  /** Use OpenAI's higher-quality `tts-1-hd` model (~2× cost, ~2× time). */
+  voiceHd?: boolean;
   /**
    * Explicit recording viewport. Overrides the format default AND
    * disables the auto-probe content-width detection. Use when you
@@ -547,8 +561,12 @@ export async function runDemo(request: RunRequest): Promise<RunResult> {
         trimStartMs: computedTrim,
         ...(request.musicPath !== undefined && { musicPath: request.musicPath }),
         ...(request.voiceover !== undefined && { voiceover: request.voiceover }),
+        ...(request.voiceProvider !== undefined && {
+          voiceProvider: request.voiceProvider,
+        }),
         ...(request.voice !== undefined && { voice: request.voice }),
         ...(request.voiceRate !== undefined && { voiceRate: request.voiceRate }),
+        ...(request.voiceHd !== undefined && { voiceHd: request.voiceHd }),
       });
       log(`ffmpeg done (${((Date.now() - ffStart) / 1000).toFixed(1)}s)`);
       // Clean up the source webm now that we have the mp4.
