@@ -232,40 +232,73 @@ export async function encodeVideo(req: EncodeRequest): Promise<EncodeResult> {
   const yFromBottom = req.format === "tiktok" ? 300 : 56;
   const trimStartMs = Math.max(0, req.trimStartMs ?? 0);
 
-  // Probe webm duration upfront so we can:
+  // Probe webm duration upfront. Used for:
   //   1. Cap output with -t (avoids -shortest+stream_loop hang on infinite music)
   //   2. Schedule a precise audio fade-out 1.5s before the end
+  //   3. Final segment boundary when computing voice-stretched timeline
   const webmDuration = await probeDuration(ffmpegStatic, req.webmPath);
-  // Output duration after trim; clamp to >= 0.5s so afade math stays sane.
-  const targetDuration = Math.max(
-    0.5,
-    webmDuration - trimStartMs / 1000,
-  );
+  const videoEndOrigMs = Math.max(0, webmDuration * 1000 - trimStartMs);
+
+  // === Voiceover generation (must come BEFORE filter build) ===
+  // Voices are generated upfront so we can probe their durations and
+  // know where to insert freeze-frame pads. Without voiceover this is
+  // a no-op.
+  const voiceTracks = req.voiceover
+    ? await generateVoiceTracks(req.timeline, trimStartMs, req, ffmpegStatic)
+    : [];
+
+  // === Voice-aware stretching ===
+  // For each action, decide whether its voice clip overruns the
+  // action's natural window and, if so, how much freeze-frame
+  // padding to insert. When voiceover is off, segments is empty.
+  const stretchedTimeline = req.voiceover
+    ? computeStretchedTimeline(req.timeline, voiceTracks, trimStartMs, videoEndOrigMs)
+    : { segments: [] as ReadonlyArray<StretchedAction>, totalDurationMs: videoEndOrigMs };
+  const needsStretch = anyPaddingNeeded(stretchedTimeline.segments);
+
+  const targetDurationMs = Math.max(500, stretchedTimeline.totalDurationMs);
+  const targetDuration = targetDurationMs / 1000;
 
   // === Video filter chain ===
-  // 1. Trim leading dead air via -ss (input-side, fast).
-  // 2. Scale-to-fit inside canvas with letterbox padding.
-  // 3. Burn drawtext captions at yFromBottom from canvas bottom.
-  const drawtext = buildDrawtextChain(
-    req.timeline,
-    fontSize,
-    yFromBottom,
-    trimStartMs,
-  );
-
   // youtube: scale-to-fit inside 1280×720 with letterbox if input AR
   //   differs from 16:9 (handles odd headless viewport sizes).
   // tiktok:  scale-to-fit inside 1080×1920 with black bars centered.
-  // `force_original_aspect_ratio=decrease` guarantees the scaled frame
-  // never exceeds the canvas in either dimension, so the pad target is
-  // always >= scaled input. (ow-iw)/2,(oh-ih)/2 centers it.
+  // `force_original_aspect_ratio=decrease` guarantees the scaled
+  // frame never exceeds the canvas in either dimension, so the pad
+  // target is always >= scaled input. (ow-iw)/2,(oh-ih)/2 centers it.
   const scalePad = [
     `scale=${canvas.w}:${canvas.h}:force_original_aspect_ratio=decrease:flags=lanczos`,
     `pad=${canvas.w}:${canvas.h}:(ow-iw)/2:(oh-ih)/2:black`,
     `setsar=1`,
   ].join(",");
 
-  const videoFilter = drawtext.length > 0 ? `${scalePad},${drawtext}` : scalePad;
+  // Build drawtext chain. Two paths:
+  //   - Stretched: each caption's enable= window uses the NEW (post-
+  //     pad) timing so captions stay synced to the visuals after
+  //     freeze-frame inserts.
+  //   - Normal: original startMs/endMs minus trimStartMs.
+  const drawtext = needsStretch
+    ? buildStretchedDrawtextChain(
+        req.timeline,
+        stretchedTimeline.segments,
+        fontSize,
+        yFromBottom,
+      )
+    : buildDrawtextChain(req.timeline, fontSize, yFromBottom, trimStartMs);
+
+  // Build the full video filter. Stretched path produces a filter
+  // chain that already includes `[v]` as the final label and uses
+  // `;` to separate stages, so it's slotted into filter_complex
+  // directly. Non-stretched path returns a comma-joined value chain.
+  const videoFilterStretched = needsStretch
+    ? buildStretchedVideoFilter(stretchedTimeline.segments, scalePad, drawtext)
+    : null;
+  const videoFilterFlat =
+    videoFilterStretched === null
+      ? drawtext.length > 0
+        ? `${scalePad},${drawtext}`
+        : scalePad
+      : null;
 
   // === Build args ===
   const bitrate = FORMAT_BITRATES[req.format];
@@ -279,12 +312,7 @@ export async function encodeVideo(req: EncodeRequest): Promise<EncodeResult> {
   args.push("-i", req.webmPath);
 
   // === Audio inputs ===
-  // Voiceover tracks come BEFORE music (so their input indices are
-  // contiguous from #1). Each voice clip has a known startMs (action's
-  // start time, post-trim). Music is the last audio input.
-  const voiceTracks = req.voiceover
-    ? await generateVoiceTracks(req.timeline, trimStartMs, req)
-    : [];
+  // Voice tracks become inputs #1..#N. Music (if any) is input #N+1.
   for (const v of voiceTracks) {
     args.push("-i", v.path);
   }
@@ -300,27 +328,32 @@ export async function encodeVideo(req: EncodeRequest): Promise<EncodeResult> {
     args.push("-i", req.musicPath as string);
   }
 
+  // Voice → segment lookup so we can use the SEQUENTIAL (post-stretch)
+  // start time when delaying each voice clip. Without stretching the
+  // segments array is empty and we fall back to the voice's original
+  // start time.
+  const segmentByTimingIdx = new Map<number, StretchedAction>();
+  for (const s of stretchedTimeline.segments) {
+    if (s.voice) segmentByTimingIdx.set(s.voice.timingIndex, s);
+  }
+
   // === Audio filter graph ===
   const hasAudio = voiceTracks.length > 0 || hasMusic;
   if (hasAudio) {
     const audioChains: string[] = [];
     const mixLabels: string[] = [];
 
-    // Voiceover: each clip is one ffmpeg input. Delay it to its
-    // start time, normalize to stereo. We don't trim — if a caption
-    // runs longer than its action window the voice carries into the
-    // next action, which usually sounds fine since captions describe
-    // the upcoming action.
     voiceTracks.forEach((v, i) => {
       const inputIdx = 1 + i;
       const label = `vo${i}`;
+      const seg = segmentByTimingIdx.get(v.timingIndex);
+      const startMs = seg ? seg.newStartMs : v.origStartMs;
       audioChains.push(
-        `[${inputIdx}:a]adelay=${v.startMs}|${v.startMs},aformat=channel_layouts=stereo,volume=${(req.voiceVolume ?? 1.0).toFixed(2)}[${label}]`,
+        `[${inputIdx}:a]adelay=${startMs}|${startMs},aformat=channel_layouts=stereo,volume=${(req.voiceVolume ?? 1.0).toFixed(2)}[${label}]`,
       );
       mixLabels.push(label);
     });
 
-    // Music: low volume, fade in 1.5s, fade out 1.5s before end.
     if (hasMusic) {
       const musicVolume = req.musicVolume ?? 0.15;
       const fadeOutDur = 1.5;
@@ -331,27 +364,35 @@ export async function encodeVideo(req: EncodeRequest): Promise<EncodeResult> {
       mixLabels.push("music");
     }
 
-    // Mix everything down to [a]. normalize=0 prevents amix from
-    // auto-attenuating when there are many inputs (which would make
-    // single-voice moments quiet). duration=longest keeps audio
-    // running until the longest stream ends; the output -t cap
-    // truncates it cleanly.
     const audioFilter =
       mixLabels.length === 1
         ? `${audioChains[0]!.replace(`[${mixLabels[0]}]`, "[a]")}`
         : `${audioChains.join(";")};[${mixLabels.join("][")}]amix=inputs=${mixLabels.length}:duration=longest:normalize=0[a]`;
 
-    const filterComplex = `[0:v]${videoFilter}[v];${audioFilter}`;
+    // The video filter slot depends on the path:
+    //   stretched:    full chain with [v] label; just append ;audio
+    //   flat:         needs [0:v]<chain>[v] wrapper
+    const videoChain =
+      videoFilterStretched !== null
+        ? videoFilterStretched
+        : `[0:v]${videoFilterFlat}[v]`;
+    const filterComplex = `${videoChain};${audioFilter}`;
     args.push("-filter_complex", filterComplex);
     args.push("-map", "[v]", "-map", "[a]");
+  } else if (videoFilterStretched !== null) {
+    // Stretched video, no audio. filter_complex is needed for the
+    // segment+concat machinery; -vf can't do it.
+    args.push("-filter_complex", videoFilterStretched);
+    args.push("-map", "[v]");
+    args.push("-an");
   } else {
-    args.push("-vf", videoFilter);
-    args.push("-an"); // no audio
+    args.push("-vf", videoFilterFlat as string);
+    args.push("-an");
   }
 
   // Hard duration cap. Required when music is `-stream_loop -1` so the
-  // mux actually terminates. Harmless for the no-music case (matches
-  // the natural webm length minus trim).
+  // mux actually terminates, AND when voice stretching extends the
+  // total duration past the source video's natural length.
   args.push("-t", targetDuration.toFixed(3));
 
   // Encoder
@@ -458,7 +499,12 @@ async function dumpFfmpegArgs(
 /** A generated voiceover clip + the time it should start (post-trim). */
 interface VoiceTrack {
   path: string;
-  startMs: number;
+  /** Original action start in post-trim ms (before any stretching). */
+  origStartMs: number;
+  /** Action this voice corresponds to — needed to map back when stretching. */
+  timingIndex: number;
+  /** Filled in after probing. ms. */
+  durationMs?: number;
 }
 
 /**
@@ -477,9 +523,11 @@ async function generateVoiceTracks(
   timeline: ReadonlyArray<ActionTiming>,
   trimStartMs: number,
   req: EncodeRequest,
+  ffmpegBin: string,
 ): Promise<VoiceTrack[]> {
   const tracks: VoiceTrack[] = [];
-  for (const t of timeline) {
+  for (let i = 0; i < timeline.length; i++) {
+    const t = timeline[i]!;
     const text = captionFor(t);
     if (!text) continue;
     const startMs = Math.max(0, t.startMs - trimStartMs);
@@ -499,9 +547,190 @@ async function generateVoiceTracks(
         cause: err instanceof Error ? err : undefined,
       });
     }
-    tracks.push({ path, startMs });
+    // Probe duration so the stretch logic can plan freeze-frame inserts.
+    const durationMs = await probeMediaDurationMs(ffmpegBin, path);
+    tracks.push({ path, origStartMs: startMs, timingIndex: i, durationMs });
   }
   return tracks;
+}
+
+/** Probe a media file's duration in milliseconds. Returns 0 on failure. */
+function probeMediaDurationMs(bin: string, path: string): Promise<number> {
+  return new Promise((resolve) => {
+    const proc = spawn(bin, ["-i", path, "-hide_banner"], {
+      stdio: ["ignore", "ignore", "pipe"],
+    });
+    let stderr = "";
+    proc.stderr.on("data", (c: Buffer) => {
+      stderr += c.toString();
+    });
+    proc.on("error", () => resolve(0));
+    proc.on("close", () => {
+      const m = stderr.match(/Duration: (\d+):(\d+):(\d+\.\d+)/);
+      if (!m) return resolve(0);
+      const h = Number(m[1]);
+      const min = Number(m[2]);
+      const s = Number(m[3]);
+      resolve((h * 3600 + min * 60 + s) * 1000);
+    });
+  });
+}
+
+/**
+ * Per-action info after voice-aware stretching. The video gets
+ * extended (freeze-frame padding inserted between actions) so each
+ * voice clip has room to finish before the next action's voice
+ * starts.
+ */
+interface StretchedAction {
+  /** ORIGINAL post-trim segment in the source video. */
+  origStartMs: number;
+  /** Original segment end (= next action's start, or video end for last). */
+  origEndMs: number;
+  /** Extra freeze-frame padding to add at the END of this segment. */
+  padAfterMs: number;
+  /** Voice for this action, if any. Already mapped 1:1 with action index. */
+  voice?: VoiceTrack;
+  /** START of this action in the OUTPUT (stretched) timeline. ms. */
+  newStartMs: number;
+  /** END of this action in the output timeline. ms. */
+  newEndMs: number;
+}
+
+const VOICE_TAIL_GAP_MS = 150;
+
+/**
+ * Walk the timeline and decide where to insert freeze-frame pads so
+ * each voice clip plays in full before the next action's voice. The
+ * "natural" duration of action i is `action[i+1].startMs -
+ * action[i].startMs` (or video end for the last). If voice[i]
+ * exceeds that, we insert padding equal to the overrun + a small
+ * tail gap.
+ *
+ * Returns segments aligned to action[i].startMs boundaries, plus the
+ * total output duration in ms.
+ */
+function computeStretchedTimeline(
+  timeline: ReadonlyArray<ActionTiming>,
+  voices: VoiceTrack[],
+  trimStartMs: number,
+  videoEndOrigMs: number,
+): { segments: StretchedAction[]; totalDurationMs: number } {
+  const voiceByIdx = new Map<number, VoiceTrack>();
+  for (const v of voices) voiceByIdx.set(v.timingIndex, v);
+
+  const segments: StretchedAction[] = [];
+  let cumShiftMs = 0;
+  for (let i = 0; i < timeline.length; i++) {
+    const t = timeline[i]!;
+    const next = timeline[i + 1];
+    const origStartMs = Math.max(0, t.startMs - trimStartMs);
+    const origEndMs = next
+      ? Math.max(origStartMs, next.startMs - trimStartMs)
+      : videoEndOrigMs;
+    const naturalDurMs = origEndMs - origStartMs;
+    const v = voiceByIdx.get(i);
+    const voiceDurMs = v?.durationMs ?? 0;
+    const requiredDurMs =
+      voiceDurMs > 0 ? Math.max(naturalDurMs, voiceDurMs + VOICE_TAIL_GAP_MS) : naturalDurMs;
+    const padAfterMs = requiredDurMs - naturalDurMs;
+
+    segments.push({
+      origStartMs,
+      origEndMs,
+      padAfterMs,
+      ...(v && { voice: v }),
+      newStartMs: origStartMs + cumShiftMs,
+      newEndMs: origStartMs + cumShiftMs + requiredDurMs,
+    });
+    cumShiftMs += padAfterMs;
+  }
+  return { segments, totalDurationMs: videoEndOrigMs + cumShiftMs };
+}
+
+/** True if any segment requires freeze-frame padding (voice overrun). */
+function anyPaddingNeeded(segments: ReadonlyArray<StretchedAction>): boolean {
+  return segments.some((s) => s.padAfterMs > 1); // 1ms tolerance
+}
+
+/**
+ * Like buildDrawtextChain but uses each segment's NEW (post-stretch)
+ * start and end so captions stay in sync with the visuals after
+ * freeze-frame inserts.
+ */
+function buildStretchedDrawtextChain(
+  timeline: ReadonlyArray<ActionTiming>,
+  segments: ReadonlyArray<StretchedAction>,
+  fontSize: number,
+  yFromBottom: number,
+): string {
+  const filters: string[] = [];
+  for (let i = 0; i < timeline.length; i++) {
+    const t = timeline[i]!;
+    const seg = segments[i];
+    if (!seg) continue;
+    const caption = captionFor(t);
+    if (!caption) continue;
+    if (seg.newEndMs <= 0) continue;
+
+    const startSec = (seg.newStartMs / 1000).toFixed(3);
+    const endSec = (seg.newEndMs / 1000).toFixed(3);
+    const text = escapeDrawText(caption);
+
+    const drawtext = [
+      "drawtext=",
+      `text='${text}'`,
+      `:fontsize=${fontSize}`,
+      `:fontcolor=white`,
+      `:box=1`,
+      `:boxcolor=black@0.65`,
+      `:boxborderw=14`,
+      `:x=(w-text_w)/2`,
+      `:y=h-(text_h+${yFromBottom})`,
+      `:enable='between(t,${startSec},${endSec})'`,
+    ].join("");
+    filters.push(drawtext);
+  }
+  return filters.join(",");
+}
+
+/**
+ * Build the video filter chain when voice-aware stretching is needed.
+ * Splits the source into N segments at action boundaries, applies
+ * freeze-frame padding to each via tpad, concats them, then runs the
+ * normal scale/pad/drawtext pass.
+ *
+ * Caller passes already-stretched drawtext (with newStart/newEnd
+ * timings).
+ */
+function buildStretchedVideoFilter(
+  segments: ReadonlyArray<StretchedAction>,
+  scalePad: string,
+  drawtext: string,
+): string {
+  const N = segments.length;
+  const chains: string[] = [];
+  // Split into N references.
+  const splitOuts = segments.map((_, i) => `[s${i}_in]`).join("");
+  chains.push(`[0:v]split=${N}${splitOuts}`);
+  const concatIns: string[] = [];
+  segments.forEach((s, i) => {
+    const startSec = (s.origStartMs / 1000).toFixed(3);
+    const endSec = (s.origEndMs / 1000).toFixed(3);
+    const padSec = (s.padAfterMs / 1000).toFixed(3);
+    const tpad =
+      s.padAfterMs > 1 ? `,tpad=stop_mode=clone:stop_duration=${padSec}` : "";
+    chains.push(
+      `[s${i}_in]trim=start=${startSec}:end=${endSec},setpts=PTS-STARTPTS${tpad}[s${i}]`,
+    );
+    concatIns.push(`[s${i}]`);
+  });
+  // Concat all segments back into one continuous stream.
+  chains.push(`${concatIns.join("")}concat=n=${N}:v=1:a=0[vstretched]`);
+  // Apply normal scale/pad + drawtext on the stretched stream.
+  const tail = drawtext.length > 0 ? `,${drawtext}` : "";
+  chains.push(`[vstretched]${scalePad}${tail}[v]`);
+  return chains.join(";");
 }
 
 /** Run `say` to generate one AIFF for one caption. */
