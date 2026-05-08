@@ -20,6 +20,13 @@ export interface ModelRate {
 
 export const MODEL_RATES: Record<string, ModelRate> = {
   // Anthropic — computer-use capable
+  "claude-sonnet-4-5": {
+    provider: "anthropic",
+    name: "Claude Sonnet 4.5",
+    inputUsdPerMTok: 3.0,
+    outputUsdPerMTok: 15.0,
+    supportsComputerUse: true,
+  },
   "claude-sonnet-4-6": {
     provider: "anthropic",
     name: "Claude Sonnet 4.6",
@@ -45,14 +52,45 @@ export const MODEL_RATES: Record<string, ModelRate> = {
   },
 };
 
-/** Compute USD cost from token counts. */
+// Track which unknown model IDs we've already warned about so a 30-step
+// agent loop doesn't print 30 identical warnings.
+const warnedModelIds = new Set<string>();
+
+/**
+ * Compute USD cost from token counts. If the model isn't in
+ * MODEL_RATES, print a one-time warning to stderr and fall back to
+ * a sensible default (Claude Sonnet rates). Better to over-estimate
+ * cost than silently report $0 — a $0 print on a $1+ run is exactly
+ * the kind of "I think it's free" mistake that turns into a billing
+ * surprise later.
+ */
 export function costUsd(
   modelId: string,
   inputTokens: number,
   outputTokens: number,
 ): number {
   const rate = MODEL_RATES[modelId];
-  if (!rate) return 0;
+  if (!rate) {
+    if (!warnedModelIds.has(modelId)) {
+      warnedModelIds.add(modelId);
+      const fallback = MODEL_RATES["claude-sonnet-4-6"]!;
+      // eslint-disable-next-line no-console
+      console.warn(
+        `[demopilot] unknown model "${modelId}" — cost reporting is ` +
+          `using ${fallback.name} rates as an approximation. Add this ` +
+          `model to packages/shared/src/llm-rates.ts to silence this warning.`,
+      );
+      return (
+        (inputTokens / 1_000_000) * fallback.inputUsdPerMTok +
+        (outputTokens / 1_000_000) * fallback.outputUsdPerMTok
+      );
+    }
+    const fallback = MODEL_RATES["claude-sonnet-4-6"]!;
+    return (
+      (inputTokens / 1_000_000) * fallback.inputUsdPerMTok +
+      (outputTokens / 1_000_000) * fallback.outputUsdPerMTok
+    );
+  }
   return (
     (inputTokens / 1_000_000) * rate.inputUsdPerMTok +
     (outputTokens / 1_000_000) * rate.outputUsdPerMTok
