@@ -394,11 +394,19 @@ export async function runDemo(request: RunRequest): Promise<RunResult> {
       // Auto-compute trim if the caller didn't specify one. Cuts the
       // Chrome-launch + first-paint dead air before the first user-
       // visible action. Leave a 500ms lead-in so the cut isn't jarring.
+      //
+      // The cap (20s) covers cold-start SaaS pages — a Shopify dev
+      // store hitting the API for the first time can take 12+ seconds
+      // before the first contentful paint. A previous 4s cap left
+      // 8-9s of white screen visible on the user's actual demo run.
+      // 20s is enough for any reasonable cold-start while protecting
+      // against pathological cases (e.g., a recipe that starts with
+      // `wait 30000`).
       const computedTrim =
         request.trimStartMs !== undefined
           ? request.trimStartMs
           : timeline.length > 0
-          ? Math.max(0, Math.min(timeline[0]!.endMs - 500, 4000))
+          ? Math.max(0, Math.min(timeline[0]!.endMs - 500, 20000))
           : 0;
       if (computedTrim > 0) {
         log(`auto-trim ${(computedTrim / 1000).toFixed(1)}s of dead air from start`);
