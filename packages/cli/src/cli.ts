@@ -48,6 +48,11 @@ program
     "--source <path>",
     "absolute path to the demo target's source code. Enables search_code / read_file tools so the agent can ground selectors in real component code instead of guessing from the accessibility digest.",
   )
+  .option(
+    "--driver <kind>",
+    "playwright (web Chromium, default) | ios (iOS Simulator, NOT YET IMPLEMENTED) | android (Android Emulator, NOT YET IMPLEMENTED)",
+    "playwright",
+  )
   .action(
     async (
       goal: string,
@@ -57,12 +62,14 @@ program
         profile?: string;
         maxSteps: string;
         source?: string;
+        driver: string;
       },
     ) => {
       try {
         const sourceRoot = await resolveSourceRoot(opts.source);
+        const driverKind = validateDriverKind(opts.driver);
         console.log(
-          `[demopilot] recording "${goal}" starting at ${opts.url}…`,
+          `[demopilot] recording "${goal}" starting at ${opts.url} (driver: ${driverKind})…`,
         );
         if (sourceRoot) {
           console.log(`[demopilot] source code available at ${sourceRoot}`);
@@ -72,6 +79,7 @@ program
           startUrl: opts.url,
           outputPath: opts.out,
           maxSteps: Number(opts.maxSteps),
+          driverKind,
           ...(opts.profile !== undefined && { profileDir: opts.profile }),
           ...(sourceRoot !== undefined && { sourceRoot }),
         });
@@ -140,6 +148,11 @@ program
     "--voice-hd",
     "(openai only) use the higher-quality tts-1-hd model. ~2× cost, ~2× generation time, noticeably warmer voice.",
   )
+  .option(
+    "--driver <kind>",
+    "playwright (web Chromium, default) | ios (iOS Simulator, NOT YET IMPLEMENTED) | android (Android Emulator, NOT YET IMPLEMENTED)",
+    "playwright",
+  )
   .action(
     async (opts: {
       script: string;
@@ -155,17 +168,20 @@ program
       voice?: string;
       voiceRate?: string;
       voiceHd?: boolean;
+      driver: string;
     }) => {
       try {
         const viewportOverride = parseViewport(opts.viewport);
+        const driverKind = validateDriverKind(opts.driver);
         const loaded = await loadActionScript(opts.script);
         const label = loaded.goal ?? "demo";
         console.log(
-          `[demopilot] running ${loaded.actions.length} actions for "${label}"…`,
+          `[demopilot] running ${loaded.actions.length} actions for "${label}" (driver: ${driverKind})…`,
         );
         const result = await runDemo({
           outputPath: opts.out,
           format: opts.format,
+          driverKind,
           ...(loaded.goal !== undefined && { goal: loaded.goal }),
           ...(opts.profile !== undefined && { profileDir: opts.profile }),
           scriptedActions: loaded.actions,
@@ -266,6 +282,15 @@ async function resolveSourceRoot(
     process.exit(2);
   }
   return abs;
+}
+
+/** Narrow string → DriverKind with a clean error message. */
+function validateDriverKind(raw: string): "playwright" | "ios" | "android" {
+  if (raw === "playwright" || raw === "ios" || raw === "android") return raw;
+  console.error(
+    `[demopilot] --driver must be "playwright", "ios", or "android". Got: ${raw}`,
+  );
+  process.exit(2);
 }
 
 /** Narrow string → "say" | "openai" with a clean error message. */
