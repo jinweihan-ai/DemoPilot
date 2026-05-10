@@ -29,8 +29,10 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { createReadStream } from "node:fs";
 import { stat } from "node:fs/promises";
+import { homedir } from "node:os";
 import { extname, join, normalize, resolve as resolvePath } from "node:path";
 
+import { AnswerCache } from "./cache.js";
 import { Dispatcher } from "./dispatcher.js";
 import { PUBLIC_VIDEO_DIR } from "./runner.js";
 import { ShopifyAdminClient } from "../shopify/admin-client.js";
@@ -45,6 +47,9 @@ export interface ServerConfig {
   /** Shopify env. */
   shopDomain: string;
   shopAdminToken: string;
+  /** Path to the JSON file backing the answer cache. Defaults to
+   *  ~/.demopilot/answer-cache.json. */
+  cacheFilePath?: string;
   /** Optional render defaults forwarded to the dispatcher. */
   renderDefaults?: {
     format?: "youtube" | "tiktok";
@@ -62,10 +67,16 @@ export async function startServer(cfg: ServerConfig): Promise<void> {
     shopDomain: cfg.shopDomain,
     accessToken: cfg.shopAdminToken,
   });
+  const cache = new AnswerCache(
+    cfg.cacheFilePath ?? join(homedir(), ".demopilot", "answer-cache.json"),
+  );
+  await cache.load();
   const dispatcher = new Dispatcher({
     shopify,
+    storeDomain: cfg.shopDomain,
     publicBaseUrl,
     questionsJsonPath: cfg.questionsJsonPath,
+    cache,
     ...(cfg.renderDefaults && { renderDefaults: cfg.renderDefaults }),
   });
 

@@ -14,6 +14,7 @@ import { readFile } from "node:fs/promises";
 import { resolve as resolvePath } from "node:path";
 
 import { ShopifyAdminClient } from "../shopify/admin-client.js";
+import { AnswerCache } from "./cache.js";
 import { classifyQuestion, type WalkthroughRecipe } from "./classifier.js";
 import { renderRecipe } from "./runner.js";
 import { sendSMS } from "./sms.js";
@@ -25,6 +26,13 @@ export interface DispatcherConfig {
   publicBaseUrl: string;
   /** Path to questions.json that lists walkthrough recipes. */
   questionsJsonPath: string;
+  /** Store domain — used as a namespace in the answer cache so
+   *  multi-store deployments don't collide. */
+  storeDomain: string;
+  /** Pre-loaded answer cache. The dispatcher checks it on every
+   *  walkthrough question; if hit, it skips the render and SMSes the
+   *  cached video URL within ~1s. This is the stage moment. */
+  cache: AnswerCache;
   /** Optional override of render settings. Defaults are sensible. */
   renderDefaults?: {
     format?: "youtube" | "tiktok";
@@ -189,16 +197,44 @@ export class Dispatcher {
         endCall: true,
       };
     }
-    // Fire-and-forget the render. The call hangs up immediately while
-    // ffmpeg + the agent loop run in the background. SMS lands when ready.
-    void this.fireWalkthrough(recipe.scriptPath, to);
+
+    // CACHE CHECK: have we rendered this exact (store, recipe) before?
+    // This is the stage moment — same question second time = SMS in ~1s
+    // instead of 30-90s.
+    const cacheKey = AnswerCache.walkthroughKey(
+      this.cfg.storeDomain,
+      recipe.key,
+    );
+    const cached = this.cfg.cache.hit(cacheKey);
+    if (cached?.videoUrl) {
+      // eslint-disable-next-line no-console
+      console.log(
+        `[dispatcher] cache HIT (${cacheKey}, hits=${cached.hitCount}): ${cached.videoUrl}`,
+      );
+      void this.fireSms(to, cached.smsBody);
+      return {
+        // Note the wording difference. First time: "in about a minute."
+        // Second time: "Sending now." — that's the pitch beat.
+        say: "Sending the walkthrough now.",
+        endCall: true,
+      };
+    }
+
+    // CACHE MISS: render now, cache when done.
+    // eslint-disable-next-line no-console
+    console.log(`[dispatcher] cache MISS (${cacheKey}); rendering fresh.`);
+    void this.fireWalkthrough(recipe.scriptPath, to, cacheKey);
     return {
       say: "Got it. I'll text you a short video walkthrough in about a minute.",
       endCall: true,
     };
   }
 
-  private async fireWalkthrough(scriptPath: string, to: string): Promise<void> {
+  private async fireWalkthrough(
+    scriptPath: string,
+    to: string,
+    cacheKey: string,
+  ): Promise<void> {
     try {
       // eslint-disable-next-line no-console
       console.log(`[dispatcher] rendering ${scriptPath} for ${to}...`);
@@ -216,9 +252,15 @@ export class Dispatcher {
       console.log(
         `[dispatcher] rendered in ${(result.renderMs / 1000).toFixed(1)}s: ${result.videoUrl}`,
       );
-      await sendSMS({
-        to,
-        body: `Here's the walkthrough you asked for: ${result.videoUrl}`,
+      const smsBody = `Here's the walkthrough you asked for: ${result.videoUrl}`;
+      await sendSMS({ to, body: smsBody });
+
+      // Cache the result so the NEXT call with the same recipe key
+      // hits the fast path. Survives server restart via disk.
+      this.cfg.cache.put(cacheKey, {
+        videoUrl: result.videoUrl,
+        smsBody,
+        generatedAtMs: Date.now(),
       });
     } catch (err) {
       // eslint-disable-next-line no-console
