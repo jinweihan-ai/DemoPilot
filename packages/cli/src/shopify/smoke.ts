@@ -24,6 +24,7 @@ async function main(): Promise<void> {
   }
 
   const client = new ShopifyAdminClient({ shopDomain, accessToken });
+  const warnings: string[] = [];
 
   console.log(`[smoke] Connecting to ${shopDomain}...`);
 
@@ -38,8 +39,11 @@ async function main(): Promise<void> {
   }
 
   if (!product) {
+    warnings.push(
+      `No product matched "walnut". Run the seeder: node packages/cli/dist/shopify/seeder.js`,
+    );
     console.warn(
-      `[smoke] No product matched "walnut". Did you add the "Walnut Wooden ID Tag" product yet? See docs/SHOPIFY_DEV_STORE_SETUP.md section 2.`,
+      `[smoke] ⚠ No product matched "walnut". Run the seeder to create it.`,
     );
   } else {
     const inv = await client.inventoryFor(product);
@@ -53,14 +57,17 @@ async function main(): Promise<void> {
         console.log(`[smoke]     - ${v.variantTitle}: ${v.qty}`);
       }
     }
+    if (inv.totalQty === 0) {
+      warnings.push(
+        `"${product.title}" has 0 inventory. Re-run the seeder to set qty.`,
+      );
+    }
   }
 
   // Test 2: try to find any order (loose check that order endpoint is accessible).
   console.log(`[smoke] Checking for any test orders...`);
   try {
     const recentParams = new URLSearchParams({ limit: "3", status: "any" });
-    // Direct fetch to verify endpoint access — we don't have a "listOrders"
-    // on the client (intentional, agent doesn't need it). Just probe.
     const res = await fetch(
       `https://${shopDomain}/admin/api/2024-10/orders.json?${recentParams}`,
       { headers: { "X-Shopify-Access-Token": accessToken } },
@@ -70,18 +77,21 @@ async function main(): Promise<void> {
       console.error(
         `[smoke] Orders endpoint returned ${res.status}: ${body.slice(0, 200)}`,
       );
-      console.error(
-        `[smoke] If status is 403, the custom app is missing the "read_orders" scope.`,
-      );
+      if (res.status === 403) {
+        console.error(
+          `[smoke] → Missing "read_orders" scope on the custom app. Add it in admin → Apps → Develop apps → Configure Admin API scopes.`,
+        );
+      }
       process.exit(1);
     }
     const { orders } = (await res.json()) as {
       orders: Array<{ name: string; financial_status: string | null }>;
     };
     if (orders.length === 0) {
-      console.warn(
-        `[smoke] No orders yet. Create one via Admin → Orders → Create order (section 5 of setup doc).`,
+      warnings.push(
+        `No orders yet. Run the seeder to create one.`,
       );
+      console.warn(`[smoke] ⚠ No orders yet. Run the seeder.`);
     } else {
       console.log(`[smoke] ✓ Found ${orders.length} order(s):`);
       for (const o of orders) {
@@ -93,7 +103,18 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
-  console.log(`[smoke] All checks passed. Shopify wiring is ready.`);
+  if (warnings.length > 0) {
+    console.error(`\n[smoke] Setup incomplete (${warnings.length} issue(s)):`);
+    for (const w of warnings) console.error(`  - ${w}`);
+    console.error(
+      `\n[smoke] Auth is working, but the store has no test data yet. Run:\n` +
+        `  node packages/cli/dist/shopify/seeder.js\n` +
+        `to create products + order + inventory in one shot.`,
+    );
+    process.exit(1);
+  }
+
+  console.log(`\n[smoke] All checks passed. Shopify wiring is ready.`);
 }
 
 main().catch((err) => {
