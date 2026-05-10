@@ -287,6 +287,11 @@ class Seeder {
     variantId: number;
     unitPrice: string;
   }): Promise<ShopifyOrder> {
+    // inventory_behaviour: "bypass" — don't try to decrement stock.
+    // For seed data we want the 18 units we just set to STAY at 18.
+    // Also dodges a known race where "Unable to claim inventory"
+    // returns 422 when inventory was set seconds earlier in the
+    // same script (Shopify's inventory index needs a moment).
     const body = {
       order: {
         customer: { id: o.customerId },
@@ -299,7 +304,7 @@ class Seeder {
         ],
         financial_status: "paid",
         fulfillment_status: "fulfilled",
-        inventory_behaviour: "decrement_obeying_policy",
+        inventory_behaviour: "bypass",
         send_receipt: false,
         send_fulfillment_receipt: false,
       },
