@@ -139,32 +139,36 @@ Demo Q2 ("can I return order #1024?") needs a real order to look up.
 
 ## 6. Smoke test (5 min)
 
-Make sure DemoPilot can talk to your store. After `pnpm build`:
+From the **DemoPilot repo root** (`cd /Users/bytedance/DemoPilot` or wherever you cloned):
 
 ```bash
-node -e '
-const { ShopifyAdminClient } = require("./packages/cli/dist/shopify/admin-client.js");
-const c = new ShopifyAdminClient({
-  shopDomain: process.env.SHOPIFY_STORE_DOMAIN,
-  accessToken: process.env.SHOPIFY_ADMIN_TOKEN,
-});
-c.findProduct("walnut").then((p) => {
-  console.log("FOUND:", p?.title, "variants:", p?.variants.length);
-  return c.inventoryFor(p);
-}).then((inv) => {
-  console.log("INVENTORY:", JSON.stringify(inv, null, 2));
-});
-'
+pnpm --filter demopilot build
+node packages/cli/dist/shopify/smoke.js
 ```
 
 Expected output:
 
 ```
-FOUND: Walnut Wooden ID Tag variants: 2
-INVENTORY: { "productTitle": "Walnut Wooden ID Tag", "inStock": true, "totalQty": 28, "variantBreakdown": [...] }
+[smoke] Connecting to demopilot-test-store.myshopify.com...
+[smoke] Searching products matching "walnut"...
+[smoke] ✓ Product: "Walnut Wooden ID Tag"
+[smoke]   Handle: walnut-wooden-id-tag
+[smoke]   Inventory: 28 units across 2 variant(s)
+[smoke]     - Standard (1.5"): 18
+[smoke]     - Large (2"): 10
+[smoke] Checking for any test orders...
+[smoke] ✓ Found 1 order(s):
+[smoke]     #1001 (financial: paid)
+[smoke] All checks passed. Shopify wiring is ready.
 ```
 
-If you see this, the Shopify wiring is good and you're unblocked.
+Common failure modes:
+- **`Missing env vars`** → you forgot to set `SHOPIFY_STORE_DOMAIN` / `SHOPIFY_ADMIN_TOKEN`, or you opened a new shell that doesn't have them. Source your zshrc or re-export.
+- **`401 / 403`** → the admin token is wrong, expired, or the custom app is missing scopes. Recreate the custom app with all four scopes from step 4.
+- **`Did you add "Walnut Wooden ID Tag"?`** → step 2 wasn't done. The product handle needs to contain "walnut" somewhere.
+- **`No orders yet`** → step 5 wasn't done. Create a mock order.
+
+If everything is green, Shopify wiring is good and you're unblocked.
 
 ## 7. Record the walkthrough video (10 min — after store is built)
 
