@@ -28,8 +28,8 @@
     },
     {
       "type": "order_status",
-      "phrase": "Can I return order 1024?",
-      "expectedSMS": "Yes, order #1024 qualifies for return (delivered 5 days ago, within our 30-day window). Prepaid label: https://pawprint-studio-dev.myshopify.com/returns/1024. Refund 5-7 days after we receive it."
+      "phrase": "Can I return order 1001?",
+      "expectedSMS": "Yes, order #1001 qualifies for return (within our 30-day window). Prepaid label: https://demopilot-test-store.myshopify.com/returns/1001. Refund 5-7 days after we receive it."
     },
     {
       "type": "walkthrough",
