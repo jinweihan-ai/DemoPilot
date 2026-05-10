@@ -66,8 +66,8 @@ class Seeder {
       vendor: "Pawprint Studio",
       product_type: "ID Tags",
       variants: [
-        { title: 'Standard (1.5")', option1: 'Standard (1.5")', price: "24.00" },
-        { title: 'Large (2")',     option1: 'Large (2")',     price: "28.00" },
+        { title: 'Standard (1.5")', option1: 'Standard (1.5")', price: "24.00", inventory_management: "shopify" },
+        { title: 'Large (2")',     option1: 'Large (2")',     price: "28.00", inventory_management: "shopify" },
       ],
       options: [{ name: "Size", values: ['Standard (1.5")', 'Large (2")'] }],
       images: [{ src: "https://images.unsplash.com/photo-1583511666407-5f06533f2113?w=800" }],
@@ -82,7 +82,7 @@ class Seeder {
       vendor: "Pawprint Studio",
       product_type: "Apparel",
       variants: [
-        { title: "Default", option1: "Default", price: "35.00" },
+        { title: "Default", option1: "Default", price: "35.00", inventory_management: "shopify" },
       ],
       options: [{ name: "Title", values: ["Default"] }],
       images: [{ src: "https://images.unsplash.com/photo-1521572163474-6864f9cf17ab?w=800" }],
@@ -97,14 +97,24 @@ class Seeder {
       vendor: "Pawprint Studio",
       product_type: "Bowls",
       variants: [
-        { title: "Default", option1: "Default", price: "19.00" },
+        { title: "Default", option1: "Default", price: "19.00", inventory_management: "shopify" },
       ],
       options: [{ name: "Title", values: ["Default"] }],
       images: [{ src: "https://images.unsplash.com/photo-1601758228041-f3b2795255f1?w=800" }],
       existingHandles,
     });
 
-    // Set inventory per variant.
+    // Inventory setup is two-step:
+    //   1. Mark each inventory_item as tracked (PUT /inventory_items/{id}).
+    //      When products are created via REST, variants default to
+    //      inventory_management=null, and inventory_levels/set returns
+    //      422 "Inventory item does not have inventory tracking enabled".
+    //      The `inventory_management: "shopify"` field above handles
+    //      this for FRESH creates, but products that already exist from
+    //      a prior seeder run had their items created untracked — we
+    //      have to explicitly enable tracking on those.
+    //   2. THEN set inventory_levels with the desired qty.
+    // Both calls are idempotent.
     const invMap: Array<{ variant: ShopifyVariant; qty: number }> = [
       { variant: walnut.variants[0]!, qty: 18 },
       { variant: walnut.variants[1]!, qty: 10 },
@@ -112,6 +122,7 @@ class Seeder {
       { variant: bowl.variants[0]!, qty: 22 },
     ];
     for (const { variant, qty } of invMap) {
+      await this.enableTracking(variant.inventory_item_id);
       await this.setInventory(variant.inventory_item_id, locationId, qty);
       console.log(
         `[seed] ✓ Inventory: variant ${variant.id} (${variant.title}) → ${qty}`,
@@ -171,7 +182,15 @@ class Seeder {
     body_html: string;
     vendor: string;
     product_type: string;
-    variants: Array<{ title: string; option1: string; price: string }>;
+    variants: Array<{
+      title: string;
+      option1: string;
+      price: string;
+      /** "shopify" enables Shopify-managed inventory tracking from
+       *  creation. Without this, inventory_levels/set will 422 until
+       *  we PUT /inventory_items/{id} with tracked: true. */
+      inventory_management?: "shopify" | null;
+    }>;
     options: Array<{ name: string; values: string[] }>;
     images: Array<{ src: string }>;
     existingHandles: Set<string>;
@@ -216,6 +235,18 @@ class Seeder {
       location_id: locationId,
       inventory_item_id: inventoryItemId,
       available,
+    });
+  }
+
+  /** Enable shopify-managed inventory tracking on an inventory_item.
+   *  Idempotent — safe to call even if already tracked. Required before
+   *  inventory_levels/set will accept a qty. */
+  private async enableTracking(inventoryItemId: number): Promise<void> {
+    await this.put(`inventory_items/${inventoryItemId}.json`, {
+      inventory_item: {
+        id: inventoryItemId,
+        tracked: true,
+      },
     });
   }
 
@@ -292,6 +323,16 @@ class Seeder {
       body: JSON.stringify(body),
     });
     if (!res.ok) throw await this.errFrom(res, "POST", path);
+    return (await res.json()) as T;
+  }
+
+  private async put<T>(path: string, body: unknown): Promise<T> {
+    const res = await fetch(`${this.base}/${path}`, {
+      method: "PUT",
+      headers: this.headers,
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) throw await this.errFrom(res, "PUT", path);
     return (await res.json()) as T;
   }
 
