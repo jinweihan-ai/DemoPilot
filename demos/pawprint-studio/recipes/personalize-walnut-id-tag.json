@@ -1,0 +1,68 @@
+{
+  "$schema": "demopilot-script-v1",
+  "goal": "Personalize the walnut wooden ID tag with a pet name + phone + font",
+  "startUrl": "https://demopilot-test-store.myshopify.com/products/walnut-wooden-id-tag",
+  "createdAt": "2026-05-10T23:30:00.000Z",
+  "modelId": "hand-edited",
+  "costUsd": 0,
+  "tokens": { "input": 0, "output": 0 },
+  "actions": [
+    {
+      "action": "navigate",
+      "url": "https://demopilot-test-store.myshopify.com/products/walnut-wooden-id-tag",
+      "intent": "Open the Walnut Wooden ID Tag product"
+    },
+    {
+      "action": "wait",
+      "ms": 800,
+      "intent": ""
+    },
+    {
+      "action": "type",
+      "selector": "#prop-pet-name",
+      "value": "Biscuit",
+      "intent": "Type the pet's name"
+    },
+    {
+      "action": "wait",
+      "ms": 300,
+      "intent": ""
+    },
+    {
+      "action": "type",
+      "selector": "#prop-phone",
+      "value": "555-123-4567",
+      "intent": "Type the phone number on the tag"
+    },
+    {
+      "action": "wait",
+      "ms": 300,
+      "intent": ""
+    },
+    {
+      "action": "select",
+      "selector": "#prop-font",
+      "value": "Great Vibes",
+      "intent": "Pick Great Vibes font"
+    },
+    {
+      "action": "wait",
+      "ms": 500,
+      "intent": ""
+    },
+    {
+      "action": "click",
+      "selector": "button[type=\"submit\"][name=\"add\"]",
+      "intent": "Add to cart"
+    },
+    {
+      "action": "wait",
+      "ms": 2000,
+      "intent": ""
+    },
+    {
+      "action": "done",
+      "intent": "Tag personalized and added to cart"
+    }
+  ]
+}
