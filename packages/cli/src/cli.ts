@@ -211,13 +211,74 @@ program
 // ---------------------------------------------------------------------------
 program
   .command("serve")
-  .description("Start the DemoPilot daemon (v1, called by the extension's native host).")
-  .option("--port <n>", "preferred port (falls back to next free)", "7321")
-  .option("--secret <s>", "shared secret for auth (set by native host)")
+  .description(
+    "Start the AgentPhone webhook server. Receives inbound calls, " +
+      "classifies questions, dispatches Shopify lookups or recipe renders, " +
+      "and sends answer SMS. Required env: SHOPIFY_STORE_DOMAIN, " +
+      "SHOPIFY_ADMIN_TOKEN, ANTHROPIC_API_KEY (classifier). Optional: " +
+      "AGENTPHONE_API_KEY + AGENTPHONE_FROM_NUMBER (real SMS), " +
+      "OPENAI_API_KEY (premium TTS for walkthrough videos).",
+  )
+  .option("--port <n>", "HTTP port to listen on", "7321")
+  .option(
+    "--public-url <url>",
+    "Public base URL of this server (ngrok / cloudflared URL). Defaults to http://localhost:<port>.",
+  )
+  .option(
+    "--questions <path>",
+    "Path to the merchant's questions.json",
+    "demos/pawprint-studio/questions.json",
+  )
+  .option("--format <preset>", "Default render format for walkthroughs", "tiktok")
+  .option("--viewport <WxH>", "Render viewport for walkthroughs", "800x720")
+  .option(
+    "--voice-provider <name>",
+    "TTS provider for walkthrough voiceover (say | openai)",
+    "openai",
+  )
+  .option("--voice <name>", "TTS voice for walkthroughs", "nova")
+  .option("--music <path>", "Background music file for walkthroughs")
   .action(async (opts: Record<string, string>) => {
-    console.log("[demopilot] serve not yet implemented (v1, Days 3-7)");
-    console.log(opts);
-    process.exit(0);
+    const shopDomain = process.env["SHOPIFY_STORE_DOMAIN"];
+    const shopAdminToken = process.env["SHOPIFY_ADMIN_TOKEN"];
+    if (!shopDomain || !shopAdminToken) {
+      console.error(
+        "[demopilot] serve requires SHOPIFY_STORE_DOMAIN and SHOPIFY_ADMIN_TOKEN env vars.",
+      );
+      process.exit(2);
+    }
+    if (!process.env["ANTHROPIC_API_KEY"]) {
+      console.error(
+        "[demopilot] serve requires ANTHROPIC_API_KEY (used by the question classifier).",
+      );
+      process.exit(2);
+    }
+    const { startServer } = await import("./agentphone/server.js");
+    const port = Number(opts["port"] ?? "7321");
+    if (!Number.isFinite(port) || port <= 0 || port > 65535) {
+      console.error(`[demopilot] invalid --port: ${opts["port"]}`);
+      process.exit(2);
+    }
+    const format = opts["format"];
+    const voiceProvider = opts["voiceProvider"] ?? opts["voice-provider"];
+    await startServer({
+      port,
+      ...(opts["publicUrl"] !== undefined && { publicBaseUrl: opts["publicUrl"] }),
+      ...(opts["public-url"] !== undefined && { publicBaseUrl: opts["public-url"] }),
+      questionsJsonPath: opts["questions"] ?? "demos/pawprint-studio/questions.json",
+      shopDomain,
+      shopAdminToken,
+      renderDefaults: {
+        ...(format === "youtube" || format === "tiktok" ? { format } : {}),
+        ...(opts["viewport"] !== undefined && { viewport: opts["viewport"] }),
+        ...(voiceProvider === "say" || voiceProvider === "openai"
+          ? { voiceProvider }
+          : {}),
+        ...(opts["voice"] !== undefined && { voice: opts["voice"] }),
+        ...(opts["music"] !== undefined && { musicPath: opts["music"] }),
+      },
+    });
+    // Keep process alive — server is already listening.
   });
 
 program
