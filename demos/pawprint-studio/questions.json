@@ -1,0 +1,41 @@
+{
+  "$schema": "demopilot-question-routes-v1",
+  "store": {
+    "name": "Pawprint Studio",
+    "domain": "pawprint-studio-dev.myshopify.com",
+    "supportEmail": "hello@pawprint-studio.com",
+    "returnWindowDays": 30
+  },
+  "recipes": [
+    {
+      "key": "personalize-walnut-id-tag",
+      "description": "How to personalize the walnut wooden ID tag with a pet's name and phone number, picking a font for the engraving.",
+      "phraseExamples": [
+        "how do I personalize",
+        "how do I customize",
+        "can I add my dog's name",
+        "engrave a name",
+        "show me the customization"
+      ],
+      "scriptPath": "demos/pawprint-studio/recipes/personalize-walnut-id-tag.json"
+    }
+  ],
+  "exampleQuestions": [
+    {
+      "type": "inventory",
+      "phrase": "Do you have the walnut ID tag in stock?",
+      "expectedSMS": "Yes, walnut wooden ID tag — 28 in stock. Standard size ships in 1-2 days, large in 3-4 days. (auto-reply from Pawprint Studio)"
+    },
+    {
+      "type": "order_status",
+      "phrase": "Can I return order 1024?",
+      "expectedSMS": "Yes, order #1024 qualifies for return (delivered 5 days ago, within our 30-day window). Prepaid label: https://pawprint-studio-dev.myshopify.com/returns/1024. Refund 5-7 days after we receive it."
+    },
+    {
+      "type": "walkthrough",
+      "phrase": "How do I personalize the wooden ID tag with my dog's name and phone number?",
+      "expectedVideoUrl": "https://r2.example/pawprint/personalize-walnut-id-tag-{timestamp}.mp4",
+      "recipeKey": "personalize-walnut-id-tag"
+    }
+  ]
+}
