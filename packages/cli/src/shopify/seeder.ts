@@ -66,8 +66,8 @@ class Seeder {
       vendor: "Pawprint Studio",
       product_type: "ID Tags",
       variants: [
-        { title: 'Standard (1.5")', option1: 'Standard (1.5")', price: "24.00", inventory_management: "shopify" },
-        { title: 'Large (2")',     option1: 'Large (2")',     price: "28.00", inventory_management: "shopify" },
+        { title: 'Standard (1.5")', option1: 'Standard (1.5")', price: "24.00", inventory_management: "shopify", inventory_policy: "continue" },
+        { title: 'Large (2")',     option1: 'Large (2")',     price: "28.00", inventory_management: "shopify", inventory_policy: "continue" },
       ],
       options: [{ name: "Size", values: ['Standard (1.5")', 'Large (2")'] }],
       images: [{ src: "https://images.unsplash.com/photo-1583511666407-5f06533f2113?w=800" }],
@@ -82,7 +82,7 @@ class Seeder {
       vendor: "Pawprint Studio",
       product_type: "Apparel",
       variants: [
-        { title: "Default", option1: "Default", price: "35.00", inventory_management: "shopify" },
+        { title: "Default", option1: "Default", price: "35.00", inventory_management: "shopify", inventory_policy: "continue" },
       ],
       options: [{ name: "Title", values: ["Default"] }],
       images: [{ src: "https://images.unsplash.com/photo-1521572163474-6864f9cf17ab?w=800" }],
@@ -97,7 +97,7 @@ class Seeder {
       vendor: "Pawprint Studio",
       product_type: "Bowls",
       variants: [
-        { title: "Default", option1: "Default", price: "19.00", inventory_management: "shopify" },
+        { title: "Default", option1: "Default", price: "19.00", inventory_management: "shopify", inventory_policy: "continue" },
       ],
       options: [{ name: "Title", values: ["Default"] }],
       images: [{ src: "https://images.unsplash.com/photo-1601758228041-f3b2795255f1?w=800" }],
@@ -122,10 +122,16 @@ class Seeder {
       { variant: bowl.variants[0]!, qty: 22 },
     ];
     for (const { variant, qty } of invMap) {
+      // Three updates per variant — all idempotent:
+      //   1. Set inventory_policy=continue (button stays enabled
+      //      even if storefront cache thinks inventory is low)
+      //   2. Enable tracking (required before set-inventory works)
+      //   3. Set the actual inventory quantity
+      await this.setVariantPolicy(variant.id, "continue");
       await this.enableTracking(variant.inventory_item_id);
       await this.setInventory(variant.inventory_item_id, locationId, qty);
       console.log(
-        `[seed] ✓ Inventory: variant ${variant.id} (${variant.title}) → ${qty}`,
+        `[seed] ✓ Inventory: variant ${variant.id} (${variant.title}) → ${qty}, policy=continue`,
       );
     }
 
@@ -190,6 +196,11 @@ class Seeder {
        *  creation. Without this, inventory_levels/set will 422 until
        *  we PUT /inventory_items/{id} with tracked: true. */
       inventory_management?: "shopify" | null;
+      /** "continue" = sell when out of stock (default "deny" disables
+       *  the Add to Cart button on the storefront when stock looks
+       *  empty — which can trigger from cache lag even when stock is
+       *  actually set. "continue" makes the demo robust to that. */
+      inventory_policy?: "deny" | "continue";
     }>;
     options: Array<{ name: string; values: string[] }>;
     images: Array<{ src: string }>;
@@ -246,6 +257,24 @@ class Seeder {
       inventory_item: {
         id: inventoryItemId,
         tracked: true,
+      },
+    });
+  }
+
+  /** Set inventory_policy on an existing variant. "continue" means
+   *  "sell when out of stock" — the storefront keeps the Add-to-Cart
+   *  button enabled regardless of inventory state. The default "deny"
+   *  disables the button when inventory looks zero, which can fire
+   *  spuriously due to storefront-cache lag right after a fresh
+   *  inventory_levels/set. For demo data, "continue" is correct. */
+  private async setVariantPolicy(
+    variantId: number,
+    policy: "deny" | "continue",
+  ): Promise<void> {
+    await this.put(`variants/${variantId}.json`, {
+      variant: {
+        id: variantId,
+        inventory_policy: policy,
       },
     });
   }
