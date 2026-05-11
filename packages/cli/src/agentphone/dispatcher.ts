@@ -206,12 +206,16 @@ export class Dispatcher {
       recipe.key,
     );
     const cached = this.cfg.cache.hit(cacheKey);
-    if (cached?.videoUrl) {
+    if (cached?.videoFilename) {
+      // URL is composed FRESH each hit using the current publicBaseUrl
+      // so the cache survives ngrok URL changes / server restarts.
+      const videoUrl = this.composeVideoUrl(cached.videoFilename);
+      const smsBody = `Here's the walkthrough you asked for: ${videoUrl}`;
       // eslint-disable-next-line no-console
       console.log(
-        `[dispatcher] cache HIT (${cacheKey}, hits=${cached.hitCount}): ${cached.videoUrl}`,
+        `[dispatcher] cache HIT (${cacheKey}, hits=${cached.hitCount}): ${videoUrl}`,
       );
-      void this.fireSms(to, cached.smsBody);
+      void this.fireSms(to, smsBody);
       return {
         // Note the wording difference. First time: "in about a minute."
         // Second time: "Sending now." — that's the pitch beat.
@@ -255,11 +259,12 @@ export class Dispatcher {
       const smsBody = `Here's the walkthrough you asked for: ${result.videoUrl}`;
       await sendSMS({ to, body: smsBody });
 
-      // Cache the result so the NEXT call with the same recipe key
-      // hits the fast path. Survives server restart via disk.
+      // Cache by FILENAME only — URL gets recomposed at hit time
+      // from the server's current publicBaseUrl. This way a cache
+      // prewarmed under localhost still works when serve is later
+      // running behind ngrok.
       this.cfg.cache.put(cacheKey, {
-        videoUrl: result.videoUrl,
-        smsBody,
+        videoFilename: result.videoFilename,
         generatedAtMs: Date.now(),
       });
     } catch (err) {
@@ -273,6 +278,14 @@ export class Dispatcher {
   }
 
   // ── Helpers ─────────────────────────────────────────────────────
+
+  /** Build the public URL for a video filename using the server's
+   *  CURRENT publicBaseUrl. Re-computed on every cache hit so URL
+   *  changes (e.g. new ngrok subdomain) propagate without needing
+   *  cache invalidation. */
+  private composeVideoUrl(filename: string): string {
+    return `${this.cfg.publicBaseUrl.replace(/\/$/, "")}/videos/${filename}`;
+  }
 
   private async fireSms(to: string, body: string): Promise<void> {
     try {

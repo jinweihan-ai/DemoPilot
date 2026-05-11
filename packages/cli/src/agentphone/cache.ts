@@ -17,20 +17,30 @@ import { readFile, writeFile, mkdir } from "node:fs/promises";
 import { dirname } from "node:path";
 
 export interface CachedAnswer {
-  /** Either the URL of a pre-rendered video (walkthrough) or the
-   *  literal SMS body to send. For Phase 1 we mostly cache videoUrl;
-   *  Phase 2 may also cache the resolved SMS body for inventory /
-   *  order_status responses. */
-  videoUrl?: string;
-  smsBody: string;
+  /** For walkthroughs: the rendered mp4's BASENAME inside
+   *  PUBLIC_VIDEO_DIR (e.g. "1778466322180-d1815a40.mp4"). The
+   *  dispatcher composes the full SMS body at hit time using the
+   *  server's current publicBaseUrl + this filename, so the cache
+   *  survives ngrok URL changes / server restarts. */
+  videoFilename?: string;
+  /** For direct-text answers (inventory, order_status, etc): the
+   *  literal SMS body. Used when there's no video — answer is the
+   *  full text and won't change. */
+  smsBody?: string;
   generatedAtMs: number;
   hitCount: number;
 }
 
 interface CacheFile {
-  $schema: "demopilot-answer-cache-v1";
+  /** v1 stored full videoUrl strings, which broke on ngrok URL
+   *  changes. v2 stores filename + composes URL at hit time. */
+  $schema: "demopilot-answer-cache-v2";
   entries: Array<[string, CachedAnswer]>;
 }
+
+/** Versions older than this are silently ignored on load (forces a
+ *  prewarm to repopulate, which is cheap and avoids stale-URL bugs). */
+const CACHE_SCHEMA = "demopilot-answer-cache-v2";
 
 export class AnswerCache {
   private mem = new Map<string, CachedAnswer>();
@@ -47,6 +57,14 @@ export class AnswerCache {
     try {
       const raw = await readFile(this.filePath, "utf8");
       const parsed = JSON.parse(raw) as Partial<CacheFile>;
+      if (parsed.$schema && parsed.$schema !== CACHE_SCHEMA) {
+        // eslint-disable-next-line no-console
+        console.warn(
+          `[cache] schema mismatch: file is "${parsed.$schema}", code expects "${CACHE_SCHEMA}". ` +
+            `Ignoring old entries. Re-run prewarm to repopulate.`,
+        );
+        return;
+      }
       if (Array.isArray(parsed.entries)) {
         for (const [k, v] of parsed.entries) {
           if (typeof k === "string" && v && typeof v === "object") {
@@ -124,7 +142,7 @@ export class AnswerCache {
 
   private async persist(): Promise<void> {
     const data: CacheFile = {
-      $schema: "demopilot-answer-cache-v1",
+      $schema: CACHE_SCHEMA,
       entries: [...this.mem.entries()],
     };
     try {

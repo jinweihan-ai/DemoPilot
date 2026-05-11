@@ -11,14 +11,21 @@
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { mkdir, rename } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
 import { fileURLToPath } from "node:url";
 
 /** Where rendered mp4s live until served. Same dir the HTTP server
- *  exposes under /videos/. */
-export const PUBLIC_VIDEO_DIR = join(tmpdir(), "demopilot-public");
+ *  exposes under /videos/. Lives in ~/.demopilot/ so it survives
+ *  OS tmpdir cleanups (which can wipe /var/folders mid-day on macOS).
+ *  Important for stage day where the cache + prewarmed mp4s must
+ *  outlive a server restart. */
+export const PUBLIC_VIDEO_DIR = join(
+  homedir(),
+  ".demopilot",
+  "public-videos",
+);
 
 export interface RenderOptions {
   /** Path to a DemoPilot script JSON (a recipe). */
@@ -40,8 +47,13 @@ export interface RenderOptions {
 }
 
 export interface RenderResult {
-  /** Public URL pointing at the rendered mp4. */
+  /** Public URL pointing at the rendered mp4, built from
+   *  publicBaseUrl + filename. */
   videoUrl: string;
+  /** Just the filename portion (basename of localPath). Suitable for
+   *  caching — compose the full URL at SMS-send time from this +
+   *  the server's current publicBaseUrl. */
+  videoFilename: string;
   /** Local filesystem path (for cleanup later). */
   localPath: string;
   /** Wall-clock duration of the render in ms. */
@@ -85,7 +97,7 @@ export async function renderRecipe(opts: RenderOptions): Promise<RenderResult> {
   const renderMs = Date.now() - startedAt;
 
   const videoUrl = `${opts.publicBaseUrl.replace(/\/$/, "")}/videos/${filename}`;
-  return { videoUrl, localPath, renderMs };
+  return { videoUrl, videoFilename: filename, localPath, renderMs };
 }
 
 /**

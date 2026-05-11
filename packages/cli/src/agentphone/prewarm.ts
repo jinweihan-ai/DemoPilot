@@ -106,11 +106,12 @@ async function main(): Promise<void> {
       `[prewarm] rendered in ${(result.renderMs / 1000).toFixed(1)}s → ${result.localPath}`,
     );
 
-    // Populate the cache for serve to find.
-    const smsBody = `Here's the walkthrough you asked for: ${result.videoUrl}`;
+    // Populate the cache for serve to find. We store just the
+    // filename — the URL is composed at SMS-send time from the
+    // server's current publicBaseUrl. This way prewarming at home
+    // (localhost URL) still works when serve runs behind ngrok.
     cache.put(cacheKey, {
-      videoUrl: result.videoUrl,
-      smsBody,
+      videoFilename: result.videoFilename,
       generatedAtMs: Date.now(),
     });
 
