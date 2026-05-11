@@ -36,6 +36,14 @@ output*.mp4
 output*.html
 output*.webm
 
+# Top-level demo artifacts (one-off renders, ad-hoc scripts).
+# Curated per-merchant recipes under demos/<merchant>/recipes/ DO
+# ship in the repo — they're version-controlled with the agent loop.
+demos/*.mp4
+demos/*.webm
+demos/personalize-svg*.json
+demos/personalize-svg*.mp4
+
 # Auth files (Playwright storageState — credentials, never commit)
 .auth/
 auth-*.json
